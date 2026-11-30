@@ -1,0 +1,22 @@
+[Unit]
+Description=Auto-Entity Infra Host & Control-Plane Daemon (ae-infra)
+Documentation=https://github.com/auto-entity/auto-entity-infra
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ae-infra --config /etc/auto-entity-infra/config.toml
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+EnvironmentFile=-/etc/auto-entity-infra/env
+LimitNOFILE=65536
+WorkingDirectory=/var/lib/auto-entity-infra
+
+# Hardening (compatible with Docker/tmux/NUT host operations)
+NoNewPrivileges=false
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
