@@ -48,17 +48,12 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin metrodeck-infra
 
-      - name: Package artifact & checksum
+      - name: Package binary
         shell: bash
         run: |
           mkdir -p dist
           cp target/release/metrodeck-infra "dist/${{ matrix.asset_name }}"
           chmod +x "dist/${{ matrix.asset_name }}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "dist/${{ matrix.asset_name }}" > "dist/${{ matrix.asset_name }}.sha256"
-          else
-            shasum -a 256 "dist/${{ matrix.asset_name }}" > "dist/${{ matrix.asset_name }}.sha256"
-          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -89,15 +84,19 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Generate releases.json manifest
+      - name: Generate SHA256SUMS.txt, releases.json, and release notes
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VER: ${{ steps.ver.outputs.version }}
         shell: bash
         run: |
-          REPO="${GITHUB_REPOSITORY}"
-          TAG="${{ steps.ver.outputs.tag }}"
-          VER="${{ steps.ver.outputs.version }}"
-          SHA_X64="$(awk '{print $1}' artifacts/metrodeck-infra-linux-x86_64.sha256 || true)"
-          SHA_ARM64="$(awk '{print $1}' artifacts/metrodeck-infra-linux-aarch64.sha256 || true)"
-          SHA_MAC="$(awk '{print $1}' artifacts/metrodeck-infra-darwin-aarch64.sha256 || true)"
+          set -euo pipefail
+          (cd artifacts && sha256sum metrodeck-infra-* > SHA256SUMS.txt)
+          SHA_X64="$(awk '/metrodeck-infra-linux-x86_64$/{print $1}' artifacts/SHA256SUMS.txt || true)"
+          SHA_ARM64="$(awk '/metrodeck-infra-linux-aarch64$/{print $1}' artifacts/SHA256SUMS.txt || true)"
+          SHA_MAC="$(awk '/metrodeck-infra-darwin-aarch64$/{print $1}' artifacts/SHA256SUMS.txt || true)"
+
           cat > artifacts/releases.json <<EOF
           {
             "version": "${VER}",
@@ -119,6 +118,27 @@ jobs:
           }
           EOF
 
+          cat > /tmp/infra-notes.md <<EOF
+          ### 1-Line Homelab / Linux Node Installer
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sudo bash -s -- \\
+            --mode host-node --auth pairing-token --pairing-token "<secret>" --bind 0.0.0.0:8430
+          \`\`\`
+
+          ### Direct Downloads
+
+          | Platform | Binary |
+          |---|---|
+          | Linux (x86_64) | [\`metrodeck-infra-linux-x86_64\`](https://github.com/${REPO}/releases/download/${TAG}/metrodeck-infra-linux-x86_64) |
+          | Linux (ARM64) | [\`metrodeck-infra-linux-aarch64\`](https://github.com/${REPO}/releases/download/${TAG}/metrodeck-infra-linux-aarch64) |
+          | macOS (Apple Silicon) | [\`metrodeck-infra-darwin-aarch64\`](https://github.com/${REPO}/releases/download/${TAG}/metrodeck-infra-darwin-aarch64) |
+
+          Checksums: [\`SHA256SUMS.txt\`](https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt) · Manifest: [\`releases.json\`](https://github.com/${REPO}/releases/download/${TAG}/releases.json)
+
+          **Core Server & Desktop App:** [\`AlwaysOverScope/metrodeck\`](https://github.com/AlwaysOverScope/metrodeck/releases)
+          EOF
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -126,8 +146,15 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" artifacts/* --clobber
+            gh release edit "${TAG}" --title "MetroDeck Infra ${TAG}" --notes-file /tmp/infra-notes.md
+            STALE="$(gh release view "${TAG}" --json assets --jq '.assets[].name | select(endswith(".sha256"))' || true)"
+            if [ -n "${STALE}" ]; then
+              while IFS= read -r asset; do
+                [ -n "${asset}" ] && gh release delete-asset "${TAG}" "${asset}" --yes || true
+              done <<< "${STALE}"
+            fi
           else
             gh release create "${TAG}" artifacts/* \
               --title "MetroDeck Infra ${TAG}" \
-              --generate-notes
+              --notes-file /tmp/infra-notes.md
           fi
