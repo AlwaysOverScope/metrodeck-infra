@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Auto-Entity Infra (`ae-infra`) 1-line bootstrap installer
+# MetroDeck Infra (`ae-infra`) 1-line bootstrap installer
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/AOS-Alex/auto-entity-infra/main/scripts/install.sh | sudo bash -s -- \
+#   curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- \
 #     --mode host-node --auth pairing-token --pairing-token "<secret>" --bind 0.0.0.0:8430
 
 MODE="host-node"
@@ -21,7 +21,7 @@ OPEN_PORT="false"
 USE_TAILSCALE="false"
 BIND="0.0.0.0:8430"
 BINARY_SOURCE=""
-RELEASE_URL_BASE="${AE_INFRA_RELEASE_URL_BASE:-https://github.com/AOS-Alex/auto-entity-infra/releases/latest/download}"
+RELEASE_URL_BASE="${AE_INFRA_RELEASE_URL_BASE:-https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest/download}"
 INSTALL_BIN="/usr/local/bin/ae-infra"
 CONFIG_DIR="/etc/auto-entity-infra"
 CONFIG_PATH="${CONFIG_DIR}/config.toml"

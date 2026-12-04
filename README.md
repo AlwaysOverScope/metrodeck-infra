@@ -1,6 +1,6 @@
-# `auto-entity-infra` (`ae-infra`)
+# MetroDeck Infra (`metrodeck-infra` / `ae-infra`)
 
-Standalone host-node & multi-tenant control-plane daemon for the **Auto-Entity** stack.
+Standalone host-node & multi-tenant control-plane daemon for the [**MetroDeck**](https://github.com/AlwaysOverScope/metrodeck) stack *(formerly Auto-Entity)*.
 
 Each Linux/macOS/WSL host, homelab server, or hypervisor/cloud controller runs a single static Rust binary (`ae-infra`) exposing the unified `/infra/v1/*` HTTP + SSE protocol.
 

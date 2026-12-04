@@ -113,6 +113,6 @@ jobs:
             gh release upload "${TAG}" artifacts/* --clobber
           else
             gh release create "${TAG}" artifacts/* \
-              --title "Auto-Entity Infra ${TAG}" \
+              --title "MetroDeck Infra ${TAG}" \
               --generate-notes
           fi

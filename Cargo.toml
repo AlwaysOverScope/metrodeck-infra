@@ -11,8 +11,8 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-authors = ["auto-entity contributors"]
-repository = "https://github.com/auto-entity/auto-entity-infra"
+authors = ["AlwaysOverScope / MetroDeck contributors"]
+repository = "https://github.com/AlwaysOverScope/metrodeck-infra"
 
 [workspace.dependencies]
 ae-infra-protocol = { path = "crates/ae-infra-protocol" }
