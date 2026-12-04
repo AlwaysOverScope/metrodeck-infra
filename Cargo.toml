@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ae-infra-protocol",
-    "crates/ae-infra-telemetry",
-    "crates/ae-infra-drivers",
-    "crates/ae-infra-server",
+    "crates/metrodeck-infra-protocol",
+    "crates/metrodeck-infra-telemetry",
+    "crates/metrodeck-infra-drivers",
+    "crates/metrodeck-infra-server",
 ]
 
 [workspace.package]
@@ -15,9 +15,9 @@ authors = ["AlwaysOverScope / MetroDeck contributors"]
 repository = "https://github.com/AlwaysOverScope/metrodeck-infra"
 
 [workspace.dependencies]
-ae-infra-protocol = { path = "crates/ae-infra-protocol" }
-ae-infra-telemetry = { path = "crates/ae-infra-telemetry" }
-ae-infra-drivers = { path = "crates/ae-infra-drivers" }
+metrodeck-infra-protocol = { path = "crates/metrodeck-infra-protocol" }
+metrodeck-infra-telemetry = { path = "crates/metrodeck-infra-telemetry" }
+metrodeck-infra-drivers = { path = "crates/metrodeck-infra-drivers" }
 
 anyhow = "1.0"
 async-trait = "0.1"

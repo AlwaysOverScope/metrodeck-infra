@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ae_infra_protocol::{
+use metrodeck_infra_protocol::{
     ComputeEnvironment, DriverKind, EnvironmentStatus, ProxmoxDriverConfig,
 };
 use async_trait::async_trait;

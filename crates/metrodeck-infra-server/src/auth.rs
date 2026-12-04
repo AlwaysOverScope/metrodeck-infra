@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ae_infra_protocol::{InfraAuthConfig, InfraAuthMode, InfraOidcConfig, TenantContext};
+use metrodeck_infra_protocol::{InfraAuthConfig, InfraAuthMode, InfraOidcConfig, TenantContext};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
@@ -732,7 +732,7 @@ pub fn sign_hs256_jwt(claims: &JwtClaims, secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ae_infra_protocol::TrustedIdentityProvider;
+    use metrodeck_infra_protocol::TrustedIdentityProvider;
 
     #[tokio::test]
     async fn rbac_separates_explicit_admins_from_sandboxed_members_and_supports_multi_issuer() {

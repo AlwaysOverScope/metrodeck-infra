@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
-use ae_infra_protocol::{GpuTelemetry, HealthState, LoadAvg};
+use metrodeck_infra_protocol::{GpuTelemetry, HealthState, LoadAvg};
 use tokio::process::Command;
 
 /// Parsed aggregate CPU ticks from the `cpu ` line of `/proc/stat`.

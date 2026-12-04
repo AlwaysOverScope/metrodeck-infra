@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-use ae_infra_protocol::InfraAuthMode;
-use ae_infra_server::cli::Cli;
-use ae_infra_server::config::{load_config, save_config_atomic};
-use ae_infra_server::{InfraAppState, build_router};
+use metrodeck_infra_protocol::InfraAuthMode;
+use metrodeck_infra_server::cli::Cli;
+use metrodeck_infra_server::config::{load_config, save_config_atomic};
+use metrodeck_infra_server::{InfraAppState, build_router};
 use anyhow::{Context, Result};
 use clap::Parser;
 use serde_json::json;
@@ -112,7 +112,7 @@ async fn main() -> Result<()> {
     });
 
     // Autonomous background self-update loop (when `update_policy.auto_update = true`).
-    ae_infra_server::updater::spawn_auto_update_loop(state.clone());
+    metrodeck_infra_server::updater::spawn_auto_update_loop(state.clone());
 
     let router = build_router(state);
     let listener = TcpListener::bind(&bind_addr)

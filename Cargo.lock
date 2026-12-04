@@ -3,74 +3,6 @@
 version = 4
 
 [[package]]
-name = "ae-infra-drivers"
-version = "0.1.0"
-dependencies = [
- "ae-infra-protocol",
- "async-trait",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ae-infra-protocol"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "ae-infra-server"
-version = "0.1.0"
-dependencies = [
- "ae-infra-drivers",
- "ae-infra-protocol",
- "ae-infra-telemetry",
- "anyhow",
- "axum",
- "base64 0.22.1",
- "chrono",
- "clap",
- "futures-util",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-stream",
- "toml",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "ae-infra-telemetry"
-version = "0.1.0"
-dependencies = [
- "ae-infra-protocol",
- "anyhow",
- "chrono",
- "libc",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -914,6 +846,74 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "metrodeck-infra-drivers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "metrodeck-infra-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "metrodeck-infra-protocol"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "metrodeck-infra-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures-util",
+ "metrodeck-infra-drivers",
+ "metrodeck-infra-protocol",
+ "metrodeck-infra-telemetry",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "metrodeck-infra-telemetry"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "libc",
+ "metrodeck-infra-protocol",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "mime"

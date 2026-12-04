@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use ae_infra_protocol::{HealthState, UpsTelemetry};
+use metrodeck_infra_protocol::{HealthState, UpsTelemetry};
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 

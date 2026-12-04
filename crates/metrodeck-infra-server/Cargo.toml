@@ -1,5 +1,5 @@
 [package]
-name = "ae-infra-server"
+name = "metrodeck-infra-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,17 +7,17 @@ authors.workspace = true
 description = "Standalone host-node & multi-tenant control-plane daemon (ae-infra)"
 
 [lib]
-name = "ae_infra_server"
+name = "metrodeck_infra_server"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ae-infra"
+name = "metrodeck-infra"
 path = "src/main.rs"
 
 [dependencies]
-ae-infra-protocol.workspace = true
-ae-infra-telemetry.workspace = true
-ae-infra-drivers.workspace = true
+metrodeck-infra-protocol.workspace = true
+metrodeck-infra-telemetry.workspace = true
+metrodeck-infra-drivers.workspace = true
 
 anyhow.workspace = true
 axum.workspace = true

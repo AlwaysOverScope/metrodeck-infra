@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ae_infra_protocol::{InfraUpdatePolicy, UpdateRequest, UpdateResponse};
+use metrodeck_infra_protocol::{InfraUpdatePolicy, UpdateRequest, UpdateResponse};
 use chrono::Utc;
 use ring::digest::{Context, SHA256};
 use serde::Deserialize;
@@ -107,7 +107,7 @@ struct GithubAsset {
 
 fn asset_matches_platform(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if !lower.contains("ae-infra") {
+    if !lower.contains("metrodeck-infra") && !lower.contains("ae-infra") {
         return false;
     }
     let os_ok = match std::env::consts::OS {
@@ -301,7 +301,7 @@ fn schedule_graceful_restart(binary_path: PathBuf) {
 pub async fn execute_update(state: &InfraAppState, req: UpdateRequest) -> UpdateResponse {
     let policy = state.config.read().await.update_policy.clone();
     let binary_path = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/ae-infra"));
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/metrodeck-infra"));
     let binary_path_str = binary_path.display().to_string();
 
     if req.requested_by_client_version.is_some() && !policy.allow_client_ping_update {

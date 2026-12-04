@@ -1,36 +1,36 @@
-# MetroDeck Infra (`metrodeck-infra` / `ae-infra`)
+# MetroDeck Infra (`metrodeck-infra` / `metrodeck-infra`)
 
 Standalone host-node & multi-tenant control-plane daemon for the [**MetroDeck**](https://github.com/AlwaysOverScope/metrodeck) stack.
 
-Each Linux/macOS/WSL host, homelab server, or hypervisor/cloud controller runs a single static Rust binary (`ae-infra`) exposing the unified `/infra/v1/*` HTTP + SSE protocol.
+Each Linux/macOS/WSL host, homelab server, or hypervisor/cloud controller runs a single static Rust binary (`metrodeck-infra`) exposing the unified `/infra/v1/*` HTTP + SSE protocol.
 
 ## Workspace Layout
 
 | Crate | Purpose |
 | :--- | :--- |
-| [`crates/ae-infra-protocol`](crates/ae-infra-protocol) | Shared wire protocol, `InfraConfig`, telemetry snapshots, compute environments, power actions, and `TenantContext` types |
-| [`crates/ae-infra-telemetry`](crates/ae-infra-telemetry) | Linux `/proc` & `/sys` host metrics, `statvfs` disk metrics, optional `nvidia-smi` GPU & NUT `upsc` UPS collectors, and automated low-battery drain policy evaluator |
-| [`crates/ae-infra-drivers`](crates/ae-infra-drivers) | Uniform `ComputeDriver` trait with `LocalDriver`, `DockerDriver`, `ProxmoxDriver`, `DigitalOceanDriver`, `CloudVmDriver`, and `SshPoolDriver` |
-| [`crates/ae-infra-server`](crates/ae-infra-server) | Axum `/infra/v1/*` daemon (`ae-infra`) with `disabled`, `pairing_token`, and multi-tenant `oidc` (JWKS RS256 + HS256) auth middleware and atomic `config.toml` persistence |
+| [`crates/metrodeck-infra-protocol`](crates/metrodeck-infra-protocol) | Shared wire protocol, `InfraConfig`, telemetry snapshots, compute environments, power actions, and `TenantContext` types |
+| [`crates/metrodeck-infra-telemetry`](crates/metrodeck-infra-telemetry) | Linux `/proc` & `/sys` host metrics, `statvfs` disk metrics, optional `nvidia-smi` GPU & NUT `upsc` UPS collectors, and automated low-battery drain policy evaluator |
+| [`crates/metrodeck-infra-drivers`](crates/metrodeck-infra-drivers) | Uniform `ComputeDriver` trait with `LocalDriver`, `DockerDriver`, `ProxmoxDriver`, `DigitalOceanDriver`, `CloudVmDriver`, and `SshPoolDriver` |
+| [`crates/metrodeck-infra-server`](crates/metrodeck-infra-server) | Axum `/infra/v1/*` daemon (`metrodeck-infra`) with `disabled`, `pairing_token`, and multi-tenant `oidc` (JWKS RS256 + HS256) auth middleware and atomic `config.toml` persistence |
 
 ## Quickstart
 
 ### Build & Run Locally
 
 ```bash
-cargo build --bin ae-infra
+cargo build --bin metrodeck-infra
 
 # Initialize a starter config
-./target/debug/ae-infra --init-config --config ./ae-infra.toml --mode host-node --auth disabled --bind 0.0.0.0:8430
+./target/debug/metrodeck-infra --init-config --config ./ae-infra.toml --mode host-node --auth disabled --bind 0.0.0.0:8430
 
 # Start the daemon
-./target/debug/ae-infra --config ./ae-infra.toml
+./target/debug/metrodeck-infra --config ./ae-infra.toml
 ```
 
 ### Pairing-Token Mode
 
 ```bash
-./target/debug/ae-infra --mode host-node --auth pairing-token --pairing-token "my-secret-token" --bind 0.0.0.0:8430
+./target/debug/metrodeck-infra --mode host-node --auth pairing-token --pairing-token "my-secret-token" --bind 0.0.0.0:8430
 ```
 
 ### Multi-Tenant OIDC Control-Plane Mode

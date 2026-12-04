@@ -22,7 +22,7 @@ USE_TAILSCALE="false"
 BIND="0.0.0.0:8430"
 BINARY_SOURCE=""
 RELEASE_URL_BASE="${AE_INFRA_RELEASE_URL_BASE:-https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest/download}"
-INSTALL_BIN="/usr/local/bin/ae-infra"
+INSTALL_BIN="/usr/local/bin/metrodeck-infra"
 CONFIG_DIR="/etc/auto-entity-infra"
 CONFIG_PATH="${CONFIG_DIR}/config.toml"
 STATE_DIR="/var/lib/auto-entity-infra"
@@ -138,22 +138,23 @@ esac
 mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
 
 if [[ -n "${BINARY_SOURCE}" ]]; then
-  echo "[ae-infra] Installing local binary from ${BINARY_SOURCE} -> ${INSTALL_BIN}"
+  echo "[metrodeck-infra] Installing local binary from ${BINARY_SOURCE} -> ${INSTALL_BIN}"
   install -m 0755 "${BINARY_SOURCE}" "${INSTALL_BIN}"
-elif [[ -x "./target/release/ae-infra" ]]; then
-  echo "[ae-infra] Installing locally built release binary -> ${INSTALL_BIN}"
-  install -m 0755 "./target/release/ae-infra" "${INSTALL_BIN}"
-elif [[ -x "./target/debug/ae-infra" ]]; then
-  echo "[ae-infra] Installing locally built debug binary -> ${INSTALL_BIN}"
-  install -m 0755 "./target/debug/ae-infra" "${INSTALL_BIN}"
+elif [[ -x "./target/release/metrodeck-infra" ]]; then
+  echo "[metrodeck-infra] Installing locally built release binary -> ${INSTALL_BIN}"
+  install -m 0755 "./target/release/metrodeck-infra" "${INSTALL_BIN}"
+elif [[ -x "./target/debug/metrodeck-infra" ]]; then
+  echo "[metrodeck-infra] Installing locally built debug binary -> ${INSTALL_BIN}"
+  install -m 0755 "./target/debug/metrodeck-infra" "${INSTALL_BIN}"
 else
-  DOWNLOAD_URL="${RELEASE_URL_BASE}/ae-infra-linux-${TARGET_ARCH}"
+  DOWNLOAD_URL="${RELEASE_URL_BASE}/metrodeck-infra-linux-${TARGET_ARCH}"
   TMP_BIN="$(mktemp)"
-  echo "[ae-infra] Downloading ${DOWNLOAD_URL}..."
+  echo "[metrodeck-infra] Downloading ${DOWNLOAD_URL}..."
   curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_BIN}"
   install -m 0755 "${TMP_BIN}" "${INSTALL_BIN}"
   rm -f "${TMP_BIN}"
 fi
+ln -sf "${INSTALL_BIN}" /usr/local/bin/ae-infra
 
 INIT_ARGS=(
   --init-config
@@ -209,7 +210,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/ae-infra --config /etc/auto-entity-infra/config.toml
+ExecStart=/usr/local/bin/metrodeck-infra --config /etc/auto-entity-infra/config.toml
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info

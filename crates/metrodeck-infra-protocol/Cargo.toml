@@ -1,5 +1,5 @@
 [package]
-name = "ae-infra-protocol"
+name = "metrodeck-infra-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -5,7 +5,7 @@ pub mod ups;
 use std::fs;
 use std::path::Path;
 
-use ae_infra_protocol::{
+use metrodeck_infra_protocol::{
     HealthState, HostTelemetrySnapshot, MonitoringConfig, PowerPolicyConfig,
 };
 use chrono::Utc;

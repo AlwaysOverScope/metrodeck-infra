@@ -1,14 +1,14 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use ae_infra_drivers::{DriverRegistry, ProvisionRequest};
-use ae_infra_protocol::{
+use metrodeck_infra_drivers::{DriverRegistry, ProvisionRequest};
+use metrodeck_infra_protocol::{
     ComputeEnvironment, CreateEnvironmentRequest, CreateSessionRequest, EnvironmentStatus,
     HostTelemetrySnapshot, INFRA_PROTOCOL_VERSION, InfraAuthMode, InfraConfig, InfraInfo,
     InfraSession, PowerAction, PowerActionRequest, PowerActionResult, SessionAllocationMode,
     UpdateRequest, UpdateResponse,
 };
-use ae_infra_telemetry::{evaluate_power_policy, read_hostname};
+use metrodeck_infra_telemetry::{evaluate_power_policy, read_hostname};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -176,7 +176,7 @@ async fn info(State(state): State<InfraAppState>) -> Json<InfraInfo> {
 fn detect_infra_endpoints(
     bind: &str,
     public_url: Option<&str>,
-) -> Vec<ae_infra_protocol::InfraEndpointCandidate> {
+) -> Vec<metrodeck_infra_protocol::InfraEndpointCandidate> {
     let port = bind.rsplit(':').next().unwrap_or("8430");
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -196,7 +196,7 @@ fn detect_infra_endpoints(
                 {
                     let url = format!("http://{dns}:{port}");
                     if seen.insert(url.clone()) {
-                        out.push(ae_infra_protocol::InfraEndpointCandidate {
+                        out.push(metrodeck_infra_protocol::InfraEndpointCandidate {
                             kind: "tailscale".into(),
                             url,
                             priority: 20,
@@ -208,7 +208,7 @@ fn detect_infra_endpoints(
                         if !ip.contains(':') {
                             let url = format!("http://{ip}:{port}");
                             if seen.insert(url.clone()) {
-                                out.push(ae_infra_protocol::InfraEndpointCandidate {
+                                out.push(metrodeck_infra_protocol::InfraEndpointCandidate {
                                     kind: "tailscale".into(),
                                     url,
                                     priority: 22,
@@ -231,7 +231,7 @@ fn detect_infra_endpoints(
                 let is_tailnet = tok.starts_with("100.");
                 let url = format!("http://{tok}:{port}");
                 if seen.insert(url.clone()) {
-                    out.push(ae_infra_protocol::InfraEndpointCandidate {
+                    out.push(metrodeck_infra_protocol::InfraEndpointCandidate {
                         kind: if is_tailnet { "tailscale" } else { "lan" }.into(),
                         url,
                         priority: if is_tailnet { 22 } else { 10 },
@@ -245,7 +245,7 @@ fn detect_infra_endpoints(
     if let Some(pub_u) = public_url.map(str::trim).filter(|s| !s.is_empty()) {
         let clean = pub_u.trim_end_matches('/').to_string();
         if seen.insert(clean.clone()) {
-            out.push(ae_infra_protocol::InfraEndpointCandidate {
+            out.push(metrodeck_infra_protocol::InfraEndpointCandidate {
                 kind: "public".into(),
                 url: clean,
                 priority: 30,

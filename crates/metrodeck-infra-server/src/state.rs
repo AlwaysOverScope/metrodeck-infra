@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ae_infra_drivers::DriverRegistry;
-use ae_infra_protocol::{
+use metrodeck_infra_drivers::DriverRegistry;
+use metrodeck_infra_protocol::{
     ComputeEnvironment, HostTelemetrySnapshot, InfraConfig, InfraEvent, InfraSession,
 };
-use ae_infra_telemetry::TelemetryCollector;
+use metrodeck_infra_telemetry::TelemetryCollector;
 use chrono::Utc;
 use serde_json::Value;
 use tokio::sync::{RwLock, broadcast};

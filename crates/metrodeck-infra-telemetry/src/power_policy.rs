@@ -1,4 +1,4 @@
-use ae_infra_protocol::{DrainPlan, HealthState, HostTelemetrySnapshot, PowerPolicyConfig};
+use metrodeck_infra_protocol::{DrainPlan, HealthState, HostTelemetrySnapshot, PowerPolicyConfig};
 
 /// Evaluate host & UPS telemetry against the configured `PowerPolicyConfig`.
 ///
@@ -100,7 +100,7 @@ pub fn evaluate_power_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ae_infra_protocol::UpsTelemetry;
+    use metrodeck_infra_protocol::UpsTelemetry;
     use chrono::Utc;
 
     fn sample_snapshot(ups: Option<UpsTelemetry>) -> HostTelemetrySnapshot {

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use ae_infra_protocol::{InfraAuthMode, InfraKind};
+use metrodeck_infra_protocol::{InfraAuthMode, InfraKind};
 use clap::{Parser, ValueEnum};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -39,7 +39,7 @@ impl From<CliAuthMode> for InfraAuthMode {
 
 /// `ae-infra` — Standalone Auto-Entity host-node & multi-tenant control-plane daemon.
 #[derive(Debug, Parser)]
-#[command(name = "ae-infra", version, about)]
+#[command(name = "metrodeck-infra", version, about)]
 pub struct Cli {
     /// Address and port to bind the HTTP/SSE API (e.g. `0.0.0.0:8430`).
     #[arg(long, env = "AE_INFRA_BIND")]

@@ -1,13 +1,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ae_infra_protocol::{
+use metrodeck_infra_protocol::{
     ComputeEnvironment, HostTelemetrySnapshot, InfraAuthConfig, InfraAuthMode, InfraConfig,
     InfraInfo, InfraKind, InfraOidcConfig, InfraSession, MonitoringConfig, PowerActionResult,
     UpdateResponse,
 };
-use ae_infra_server::auth::{JwtClaims, sign_hs256_jwt};
-use ae_infra_server::config::load_config;
-use ae_infra_server::{InfraAppState, build_router};
+use metrodeck_infra_server::auth::{JwtClaims, sign_hs256_jwt};
+use metrodeck_infra_server::config::load_config;
+use metrodeck_infra_server::{InfraAppState, build_router};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};

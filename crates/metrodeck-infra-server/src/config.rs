@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use ae_infra_protocol::InfraConfig;
+use metrodeck_infra_protocol::InfraConfig;
 use anyhow::{Context, Result};
 
 /// Load `InfraConfig` from a TOML file, or return `InfraConfig::default()` if the file does not exist.
@@ -65,7 +65,7 @@ pub fn save_config_atomic(path: &Path, config: &InfraConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ae_infra_protocol::{InfraAuthMode, InfraKind};
+    use metrodeck_infra_protocol::{InfraAuthMode, InfraKind};
 
     #[test]
     fn saves_and_loads_config_atomically() {

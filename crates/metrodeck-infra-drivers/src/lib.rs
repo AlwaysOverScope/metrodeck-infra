@@ -8,7 +8,7 @@ pub mod ssh_pool;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ae_infra_protocol::{
+use metrodeck_infra_protocol::{
     ComputeEnvironment, DriverKind, EnvironmentStatus, LocalDriverConfig, ProvisionerConfig,
     SessionAllocationMode,
 };
@@ -153,7 +153,7 @@ impl DriverRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ae_infra_protocol::CloudVmDriverConfig;
+    use metrodeck_infra_protocol::CloudVmDriverConfig;
     use serde_json::json;
 
     #[test]

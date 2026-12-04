@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ae_infra_protocol::{
+use metrodeck_infra_protocol::{
     CloudVmDriverConfig, ComputeEnvironment, DriverKind, EnvironmentStatus,
 };
 use async_trait::async_trait;

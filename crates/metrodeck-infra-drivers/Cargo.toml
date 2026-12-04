@@ -1,5 +1,5 @@
 [package]
-name = "ae-infra-drivers"
+name = "metrodeck-infra-drivers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ authors.workspace = true
 description = "Uniform compute provisioner drivers (Local, Docker, Proxmox, DigitalOcean, CloudVm, SshPool) for ae-infra"
 
 [dependencies]
-ae-infra-protocol.workspace = true
+metrodeck-infra-protocol.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 reqwest.workspace = true

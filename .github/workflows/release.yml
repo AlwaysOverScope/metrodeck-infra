@@ -1,6 +1,8 @@
-name: Release ae-infra
+name: Release metrodeck-infra
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
     tags: ["v*"]
@@ -10,20 +12,32 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: Test Workspace (metrodeck-infra-*)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit & integration tests
+        run: cargo test --workspace
+
   build:
+    needs: test
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset_name: ae-infra-linux-x86_64
+            asset_name: metrodeck-infra-linux-x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            asset_name: ae-infra-linux-aarch64
+            asset_name: metrodeck-infra-linux-aarch64
           - os: macos-14
             target: aarch64-apple-darwin
-            asset_name: ae-infra-darwin-aarch64
+            asset_name: metrodeck-infra-darwin-aarch64
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -32,13 +46,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --bin ae-infra
+        run: cargo build --release --bin metrodeck-infra
 
       - name: Package artifact & checksum
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/ae-infra "dist/${{ matrix.asset_name }}"
+          cp target/release/metrodeck-infra "dist/${{ matrix.asset_name }}"
           chmod +x "dist/${{ matrix.asset_name }}"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "dist/${{ matrix.asset_name }}" > "dist/${{ matrix.asset_name }}.sha256"
@@ -80,24 +94,24 @@ jobs:
           REPO="${GITHUB_REPOSITORY}"
           TAG="${{ steps.ver.outputs.tag }}"
           VER="${{ steps.ver.outputs.version }}"
-          SHA_X64="$(awk '{print $1}' artifacts/ae-infra-linux-x86_64.sha256 || true)"
-          SHA_ARM64="$(awk '{print $1}' artifacts/ae-infra-linux-aarch64.sha256 || true)"
-          SHA_MAC="$(awk '{print $1}' artifacts/ae-infra-darwin-aarch64.sha256 || true)"
+          SHA_X64="$(awk '{print $1}' artifacts/metrodeck-infra-linux-x86_64.sha256 || true)"
+          SHA_ARM64="$(awk '{print $1}' artifacts/metrodeck-infra-linux-aarch64.sha256 || true)"
+          SHA_MAC="$(awk '{print $1}' artifacts/metrodeck-infra-darwin-aarch64.sha256 || true)"
           cat > artifacts/releases.json <<EOF
           {
             "version": "${VER}",
             "tag_name": "${TAG}",
             "platforms": {
               "linux-x86_64": {
-                "url": "https://github.com/${REPO}/releases/download/${TAG}/ae-infra-linux-x86_64",
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/metrodeck-infra-linux-x86_64",
                 "sha256": "${SHA_X64}"
               },
               "linux-aarch64": {
-                "url": "https://github.com/${REPO}/releases/download/${TAG}/ae-infra-linux-aarch64",
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/metrodeck-infra-linux-aarch64",
                 "sha256": "${SHA_ARM64}"
               },
               "macos-aarch64": {
-                "url": "https://github.com/${REPO}/releases/download/${TAG}/ae-infra-darwin-aarch64",
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/metrodeck-infra-darwin-aarch64",
                 "sha256": "${SHA_MAC}"
               }
             }

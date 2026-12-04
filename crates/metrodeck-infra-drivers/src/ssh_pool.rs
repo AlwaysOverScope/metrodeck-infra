@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ae_infra_protocol::{
+use metrodeck_infra_protocol::{
     ComputeEnvironment, DriverKind, EnvironmentStatus, SshPoolDriverConfig,
 };
 use async_trait::async_trait;

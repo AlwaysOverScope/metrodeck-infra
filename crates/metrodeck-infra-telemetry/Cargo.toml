@@ -1,5 +1,5 @@
 [package]
-name = "ae-infra-telemetry"
+name = "metrodeck-infra-telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ authors.workspace = true
 description = "Linux/cross-platform host metrics, GPU, NUT UPS telemetry, and power policy evaluator for ae-infra"
 
 [dependencies]
-ae-infra-protocol.workspace = true
+metrodeck-infra-protocol.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 libc.workspace = true
