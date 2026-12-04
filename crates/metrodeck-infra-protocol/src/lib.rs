@@ -564,7 +564,7 @@ fn default_update_channel() -> String {
     "stable".to_string()
 }
 fn default_update_repo() -> String {
-    "AOS-Alex/auto-entity-infra".to_string()
+    "AlwaysOverScope/metrodeck-infra".to_string()
 }
 fn default_update_check_minutes() -> u64 {
     60
