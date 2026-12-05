@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use crate::{ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name};
+use crate::{
+    ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
+    validate_dns_label, validate_proxmox_node, validate_proxmox_vm_type, validate_proxmox_vmid,
+};
 
 /// Proxmox VE REST API driver supporting template cloning, per-tenant resource pools
 /// (`ae-tenant-<id>`), and VM/LXC lifecycle operations.
@@ -88,7 +91,62 @@ impl ProxmoxDriver {
             .get("vmid")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| DriverError::Config("missing metadata.vmid".into()))?;
+        validate_proxmox_node(&node)?;
+        validate_proxmox_vm_type(&vm_type)?;
+        validate_proxmox_vmid(vmid)?;
         Ok((node, vm_type, vmid))
+    }
+
+    fn resolve_provision_params(
+        &self,
+        req: &ProvisionRequest,
+    ) -> DriverResult<(String, String, u64, Option<u64>)> {
+        validate_dns_label(&req.name)?;
+
+        let (node, vm_type, vmid, template_vmid) = if req.is_admin {
+            let node = req
+                .config
+                .get("node")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&self.config.node)
+                .to_string();
+            let vm_type = req
+                .config
+                .get("vm_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&self.config.vm_type)
+                .to_string();
+            let vmid = req
+                .config
+                .get("vmid")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| self.next_vmid.fetch_add(1, Ordering::Relaxed));
+            let template_vmid = req
+                .image_or_template
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| req.config.get("template_vmid").and_then(|v| v.as_u64()))
+                .or(self.config.template_vmid);
+            (node, vm_type, vmid, template_vmid)
+        } else {
+            // Non-admin tenants never control node, vm_type, vmid, or template_vmid.
+            let vmid = self.next_vmid.fetch_add(1, Ordering::Relaxed);
+            (
+                self.config.node.clone(),
+                self.config.vm_type.clone(),
+                vmid,
+                self.config.template_vmid,
+            )
+        };
+
+        validate_proxmox_node(&node)?;
+        let vm_type = validate_proxmox_vm_type(&vm_type)?.to_string();
+        let vmid = validate_proxmox_vmid(vmid)?;
+        if let Some(tpl) = template_vmid {
+            validate_proxmox_vmid(tpl)?;
+        }
+
+        Ok((node, vm_type, vmid, template_vmid))
     }
 }
 
@@ -103,29 +161,7 @@ impl ComputeDriver for ProxmoxDriver {
         let base = self.base_url()?;
         let client = self.build_client()?;
         let pool = tenant_pool_name(&self.config.pool_prefix, &req.tenant_id);
-        let node = req
-            .config
-            .get("node")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.config.node)
-            .to_string();
-        let vm_type = req
-            .config
-            .get("vm_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.config.vm_type)
-            .to_string();
-        let vmid = req
-            .config
-            .get("vmid")
-            .and_then(|v| v.as_u64())
-            .unwrap_or_else(|| self.next_vmid.fetch_add(1, Ordering::Relaxed));
-        let template_vmid = req
-            .image_or_template
-            .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
-            .or_else(|| req.config.get("template_vmid").and_then(|v| v.as_u64()))
-            .or(self.config.template_vmid);
+        let (node, vm_type, vmid, template_vmid) = self.resolve_provision_params(req)?;
 
         self.ensure_tenant_pool(&client, &pool).await?;
 
@@ -289,5 +325,98 @@ impl ComputeDriver for ProxmoxDriver {
             "stopped" => EnvironmentStatus::Stopped,
             _ => EnvironmentStatus::Error,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrodeck_infra_protocol::SessionAllocationMode;
+
+    fn sample_driver() -> ProxmoxDriver {
+        ProxmoxDriver::new(ProxmoxDriverConfig {
+            api_url: "https://pve.lan:8006/api2/json".into(),
+            node: "pve1".into(),
+            vm_type: "qemu".into(),
+            template_vmid: Some(9000),
+            vmid_start: 3000,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn non_admin_cannot_override_vmid_node_type_or_template() {
+        let drv = sample_driver();
+        let req = ProvisionRequest {
+            env_id: "env-1".into(),
+            tenant_id: "alice".into(),
+            name: "alice-dev".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: Some("100".into()),
+            config: json!({
+                "node": "other-node",
+                "vm_type": "lxc",
+                "vmid": 101,
+                "template_vmid": 102
+            }),
+            is_admin: false,
+        };
+        let (node, vm_type, vmid, tpl) = drv.resolve_provision_params(&req).unwrap();
+        assert_eq!(node, "pve1");
+        assert_eq!(vm_type, "qemu");
+        assert_eq!(vmid, 3000);
+        assert_eq!(tpl, Some(9000));
+    }
+
+    #[test]
+    fn rejects_invalid_node_vm_type_vmid_and_name() {
+        let drv = sample_driver();
+        // Path traversal node via admin override
+        let bad_node = ProvisionRequest {
+            env_id: "env-1".into(),
+            tenant_id: "admin".into(),
+            name: "valid-name".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: None,
+            config: json!({ "node": "../cluster" }),
+            is_admin: true,
+        };
+        assert!(drv.resolve_provision_params(&bad_node).is_err());
+
+        // Invalid vm_type
+        let bad_type = ProvisionRequest {
+            env_id: "env-1".into(),
+            tenant_id: "admin".into(),
+            name: "valid-name".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: None,
+            config: json!({ "vm_type": "qemu/../../access" }),
+            is_admin: true,
+        };
+        assert!(drv.resolve_provision_params(&bad_type).is_err());
+
+        // Out-of-range vmid
+        let bad_vmid = ProvisionRequest {
+            env_id: "env-1".into(),
+            tenant_id: "admin".into(),
+            name: "valid-name".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: None,
+            config: json!({ "vmid": 50 }),
+            is_admin: true,
+        };
+        assert!(drv.resolve_provision_params(&bad_vmid).is_err());
+
+        // Unsafe name
+        let bad_name = ProvisionRequest {
+            env_id: "env-1".into(),
+            tenant_id: "alice".into(),
+            name: "bad name; rm -rf /".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: None,
+            config: json!({}),
+            is_admin: false,
+        };
+        assert!(drv.resolve_provision_params(&bad_name).is_err());
     }
 }

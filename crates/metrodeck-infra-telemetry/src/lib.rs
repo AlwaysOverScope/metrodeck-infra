@@ -17,7 +17,10 @@ pub use host::{
     read_thermal_zones,
 };
 pub use power_policy::evaluate_power_policy;
-pub use ups::{collect_ups_telemetry, derive_ups_health, parse_upsc_output};
+pub use ups::{
+    collect_ups_telemetry, derive_ups_health, parse_upsc_output, validate_ups_name,
+    validate_upsc_bin,
+};
 
 /// Unified telemetry collector combining Linux procfs/sysfs, disk, NVIDIA GPU, and NUT UPS probes.
 pub struct TelemetryCollector {

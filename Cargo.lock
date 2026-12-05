@@ -855,6 +855,7 @@ dependencies = [
  "chrono",
  "metrodeck-infra-protocol",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "thiserror",

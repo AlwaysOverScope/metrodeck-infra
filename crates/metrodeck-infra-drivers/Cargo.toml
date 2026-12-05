@@ -11,6 +11,7 @@ metrodeck-infra-protocol.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

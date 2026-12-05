@@ -112,6 +112,9 @@ pub struct InfraOidcConfig {
     /// Optional inline HMAC-SHA256 secret (primarily for tests / local dev).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hs256_secret: Option<String>,
+    /// Explicitly allow any authenticated user from a trusted IdP when all allowlists are empty.
+    #[serde(default)]
+    pub allow_open_idp_tenants: bool,
 }
 
 /// Per-Infra authentication settings.
@@ -479,6 +482,9 @@ pub struct ProvisionerConfig {
     pub default_driver: DriverKind,
     #[serde(default)]
     pub default_allocation_mode: SessionAllocationMode,
+    /// Maximum number of active environments a non-admin tenant may provision.
+    #[serde(default = "default_max_envs_per_tenant")]
+    pub max_envs_per_tenant: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalDriverConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -493,11 +499,16 @@ pub struct ProvisionerConfig {
     pub ssh_pool: Option<SshPoolDriverConfig>,
 }
 
+fn default_max_envs_per_tenant() -> usize {
+    8
+}
+
 impl Default for ProvisionerConfig {
     fn default() -> Self {
         Self {
             default_driver: DriverKind::Local,
             default_allocation_mode: SessionAllocationMode::SharedHost,
+            max_envs_per_tenant: default_max_envs_per_tenant(),
             local: Some(LocalDriverConfig::default()),
             docker: None,
             proxmox: None,
@@ -558,6 +569,9 @@ pub struct InfraUpdatePolicy {
     /// Background update check interval in minutes (minimum 15m).
     #[serde(default = "default_update_check_minutes")]
     pub check_interval_minutes: u64,
+    /// Optional hex-encoded 32-byte Ed25519 public key used to verify release binary `.sig` signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_public_key_hex: Option<String>,
 }
 
 fn default_update_channel() -> String {
@@ -579,6 +593,7 @@ impl Default for InfraUpdatePolicy {
             github_repo: default_update_repo(),
             manifest_url: None,
             check_interval_minutes: default_update_check_minutes(),
+            ed25519_public_key_hex: None,
         }
     }
 }
@@ -615,7 +630,7 @@ fn default_infra_name() -> String {
     "ae-infra-node".to_string()
 }
 fn default_bind_addr() -> String {
-    "0.0.0.0:8430".to_string()
+    "127.0.0.1:8430".to_string()
 }
 
 impl Default for InfraConfig {
@@ -985,6 +1000,7 @@ mod tests {
                     jwks_uri: None,
                     hs256_secret_env: None,
                     hs256_secret: None,
+                    allow_open_idp_tenants: false,
                 }),
             },
             monitoring: MonitoringConfig::default(),
@@ -992,6 +1008,7 @@ mod tests {
             provisioner: ProvisionerConfig {
                 default_driver: DriverKind::Proxmox,
                 default_allocation_mode: SessionAllocationMode::VmPerSession,
+                max_envs_per_tenant: 8,
                 local: Some(LocalDriverConfig::default()),
                 docker: Some(DockerDriverConfig::default()),
                 proxmox: Some(ProxmoxDriverConfig {

@@ -1,16 +1,22 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use metrodeck_infra_drivers::{DriverRegistry, ProvisionRequest};
+use metrodeck_infra_drivers::{
+    DriverRegistry, ProvisionRequest, validate_docker_runtime, validate_loopback_http_url,
+    validate_proxmox_node, validate_proxmox_vm_type, validate_proxmox_vmid, validate_ssh_target,
+    validate_systemd_unit,
+};
 use metrodeck_infra_protocol::{
     ComputeEnvironment, CreateEnvironmentRequest, CreateSessionRequest, EnvironmentStatus,
     HostTelemetrySnapshot, INFRA_PROTOCOL_VERSION, InfraAuthMode, InfraConfig, InfraInfo,
     InfraSession, PowerAction, PowerActionRequest, PowerActionResult, SessionAllocationMode,
     UpdateRequest, UpdateResponse,
 };
-use metrodeck_infra_telemetry::{evaluate_power_policy, read_hostname};
+use metrodeck_infra_telemetry::{
+    evaluate_power_policy, read_hostname, validate_ups_name, validate_upsc_bin,
+};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -21,15 +27,18 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::auth::{AuthenticatedTenant, RequireAdmin};
-use crate::config::save_config_atomic;
+use crate::config::{is_loopback_bind, save_config_atomic};
 use crate::state::InfraAppState;
+use crate::updater::{validate_github_repo, validate_https_url};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REDACTED_SECRET: &str = "[REDACTED]";
+const ALLOWED_ENV_PREFIXES: &[&str] = &["AE_INFRA_", "PVE_", "DO_", "CLOUD_", "METRODECK_"];
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -71,7 +80,115 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn extract_url_origin(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https" | "tauri") {
+        return None;
+    }
+    let host = url.host_str()?;
+    match url.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}").to_ascii_lowercase()),
+        None => Some(format!("{scheme}://{host}").to_ascii_lowercase()),
+    }
+}
+
+pub(crate) fn is_allowed_cors_origin(origin: &str, public_url: Option<&str>) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (url.path() != "/" && !url.path().is_empty())
+    {
+        return false;
+    }
+
+    let scheme = url.scheme();
+    let Some(host_raw) = url.host_str() else {
+        return false;
+    };
+    let host = host_raw.to_ascii_lowercase();
+
+    // Tauri desktop/mobile origins
+    if scheme == "tauri" && host == "localhost" && url.port().is_none() {
+        return true;
+    }
+    if matches!(scheme, "http" | "https") && host == "tauri.localhost" && url.port().is_none() {
+        return true;
+    }
+
+    // Loopback web origins (any port)
+    if matches!(scheme, "http" | "https")
+        && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    {
+        return true;
+    }
+
+    // Tailscale HTTPS MagicDNS (`https://*.ts.net`)
+    if scheme == "https" && host.ends_with(".ts.net") && host.len() > ".ts.net".len() {
+        let prefix = &host[..host.len() - ".ts.net".len()];
+        if !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && !prefix.contains("..")
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        {
+            return true;
+        }
+    }
+
+    // Configured public_url origin
+    if let Some(pub_origin) = public_url.and_then(extract_url_origin) {
+        if let Some(req_origin) = extract_url_origin(trimmed) {
+            if req_origin == pub_origin {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn build_cors_layer(state: &InfraAppState) -> CorsLayer {
+    let config_arc = state.config.clone();
+    let initial_public_url = state
+        .config
+        .try_read()
+        .ok()
+        .and_then(|c| c.public_url.clone());
+
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _req| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            let dynamic_public_url = config_arc
+                .try_read()
+                .ok()
+                .and_then(|c| c.public_url.clone())
+                .or_else(|| initial_public_url.clone());
+            is_allowed_cors_origin(origin_str, dynamic_public_url.as_deref())
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+}
+
 pub fn build_router(state: InfraAppState) -> Router {
+    let cors = build_cors_layer(&state);
     Router::new()
         // Public discovery & health
         .route("/health", get(health))
@@ -97,7 +214,7 @@ pub fn build_router(state: InfraAppState) -> Router {
         .route("/infra/v1/sessions", get(list_sessions).post(create_session))
         .route("/infra/v1/sessions/{session_id}", delete(delete_session))
         .with_state(state)
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
 }
 
@@ -297,25 +414,211 @@ async fn events_sse(
     )
 }
 
+fn redact_config(mut cfg: InfraConfig) -> InfraConfig {
+    if cfg
+        .auth
+        .pairing_token
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+    {
+        cfg.auth.pairing_token = Some(REDACTED_SECRET.to_string());
+    }
+    if let Some(ref mut oidc) = cfg.auth.oidc {
+        if oidc
+            .hs256_secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            oidc.hs256_secret = Some(REDACTED_SECRET.to_string());
+        }
+    }
+    cfg
+}
+
+fn validate_env_var_name(field: &str, name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!("{field} must be 1..=128 characters"));
+    }
+    if !ALLOWED_ENV_PREFIXES
+        .iter()
+        .any(|p| trimmed.starts_with(p) && trimmed.len() > p.len())
+    {
+        return Err(format!(
+            "{field} '{trimmed}' must start with one of: {}",
+            ALLOWED_ENV_PREFIXES.join(", ")
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(format!(
+            "{field} '{trimmed}' must contain only uppercase ASCII letters, digits, and '_'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_config(cfg: &InfraConfig) -> Result<(), String> {
+    if cfg.infra_id.trim().is_empty() {
+        return Err("infra_id must not be empty".into());
+    }
+    if cfg.bind.trim().is_empty() {
+        return Err("bind must not be empty".into());
+    }
+    if cfg.auth.mode == InfraAuthMode::Disabled && !is_loopback_bind(&cfg.bind) {
+        return Err(format!(
+            "cannot set bind '{}' while auth.mode is disabled; use loopback bind or enable pairing_token/oidc",
+            cfg.bind
+        ));
+    }
+
+    // Monitoring validation
+    validate_upsc_bin(&cfg.monitoring.upsc_bin).map_err(|e| e.to_string())?;
+    if let Some(ups_name) = cfg
+        .monitoring
+        .nut_ups_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_ups_name(ups_name).map_err(|e| e.to_string())?;
+    }
+
+    // Auth *_env validation
+    if let Some(env_name) = cfg
+        .auth
+        .pairing_token_env
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        validate_env_var_name("auth.pairing_token_env", env_name)?;
+    }
+    if let Some(ref oidc) = cfg.auth.oidc {
+        if let Some(env_name) = oidc
+            .hs256_secret_env
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_env_var_name("auth.oidc.hs256_secret_env", env_name)?;
+        }
+    }
+
+    // Provisioner validation
+    if let Some(ref docker) = cfg.provisioner.docker {
+        validate_docker_runtime(&docker.runtime).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref local) = cfg.provisioner.local {
+        if let Some(unit) = local
+            .systemd_unit
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_systemd_unit(unit).map_err(|e| e.to_string())?;
+        }
+        if let Some(ep) = local
+            .lockai_endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_loopback_http_url(ep).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(ref ssh) = cfg.provisioner.ssh_pool {
+        if let Some(unit) = ssh
+            .systemd_unit
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_systemd_unit(unit).map_err(|e| e.to_string())?;
+        }
+        for target in &ssh.targets {
+            validate_ssh_target(target).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(ref pve) = cfg.provisioner.proxmox {
+        if !pve.node.trim().is_empty() {
+            validate_proxmox_node(&pve.node).map_err(|e| e.to_string())?;
+        }
+        if !pve.vm_type.trim().is_empty() {
+            validate_proxmox_vm_type(&pve.vm_type).map_err(|e| e.to_string())?;
+        }
+        if let Some(tpl) = pve.template_vmid {
+            validate_proxmox_vmid(tpl).map_err(|e| e.to_string())?;
+        }
+        if !pve.token_secret_env.trim().is_empty() {
+            validate_env_var_name("provisioner.proxmox.token_secret_env", &pve.token_secret_env)?;
+        }
+    }
+    if let Some(ref do_cfg) = cfg.provisioner.digitalocean {
+        if !do_cfg.token_env.trim().is_empty() {
+            validate_env_var_name("provisioner.digitalocean.token_env", &do_cfg.token_env)?;
+        }
+    }
+    if let Some(ref cloud_cfg) = cfg.provisioner.cloud_vm {
+        if let Some(env_name) = cloud_cfg
+            .token_env
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_env_var_name("provisioner.cloud_vm.token_env", env_name)?;
+        }
+    }
+
+    // Update policy validation
+    if !cfg.update_policy.github_repo.trim().is_empty() {
+        validate_github_repo(&cfg.update_policy.github_repo)?;
+    }
+    if let Some(manifest) = cfg
+        .update_policy
+        .manifest_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        validate_https_url(manifest)?;
+    }
+
+    Ok(())
+}
+
 async fn get_config(
     State(state): State<InfraAppState>,
     RequireAdmin(_ctx): RequireAdmin,
 ) -> Json<InfraConfig> {
     let cfg = state.config.read().await.clone();
-    Json(cfg)
+    Json(redact_config(cfg))
 }
 
 async fn put_config(
     State(state): State<InfraAppState>,
     RequireAdmin(_ctx): RequireAdmin,
-    Json(new_cfg): Json<InfraConfig>,
+    Json(mut new_cfg): Json<InfraConfig>,
 ) -> Result<Json<InfraConfig>, ApiError> {
-    if new_cfg.infra_id.trim().is_empty() {
-        return Err(ApiError::bad_request("infra_id must not be empty"));
+    let existing = state.config.read().await.clone();
+
+    // Preserve existing secrets when incoming value is "[REDACTED]" or omitted while auth mode is unchanged.
+    let preserve_pairing = new_cfg.auth.pairing_token.as_deref() == Some(REDACTED_SECRET)
+        || (new_cfg.auth.pairing_token.is_none()
+            && new_cfg.auth.mode == existing.auth.mode
+            && new_cfg.auth.pairing_token_env == existing.auth.pairing_token_env);
+    if preserve_pairing {
+        new_cfg.auth.pairing_token = existing.auth.pairing_token.clone();
     }
-    if new_cfg.bind.trim().is_empty() {
-        return Err(ApiError::bad_request("bind must not be empty"));
+
+    if let (Some(new_oidc), Some(old_oidc)) =
+        (new_cfg.auth.oidc.as_mut(), existing.auth.oidc.as_ref())
+    {
+        let preserve_hs256 = new_oidc.hs256_secret.as_deref() == Some(REDACTED_SECRET)
+            || (new_oidc.hs256_secret.is_none()
+                && new_cfg.auth.mode == existing.auth.mode
+                && new_oidc.hs256_secret_env == old_oidc.hs256_secret_env);
+        if preserve_hs256 {
+            new_oidc.hs256_secret = old_oidc.hs256_secret.clone();
+        }
     }
+
+    validate_config(&new_cfg).map_err(ApiError::bad_request)?;
 
     save_config_atomic(&state.config_path, &new_cfg)
         .map_err(|e| ApiError::internal(format!("failed to persist config.toml: {e}")))?;
@@ -330,7 +633,7 @@ async fn put_config(
         json!({ "infra_id": new_cfg.infra_id, "kind": new_cfg.kind, "auth_mode": new_cfg.auth.mode }),
     );
 
-    Ok(Json(new_cfg))
+    Ok(Json(redact_config(new_cfg)))
 }
 
 async fn power_action(
@@ -522,6 +825,25 @@ async fn create_environment(
     }
 
     let cfg = state.config.read().await.clone();
+
+    // Enforce per-tenant environment quota for non-admin callers.
+    if !ctx.is_admin {
+        let limit = cfg.provisioner.max_envs_per_tenant;
+        let current_count = state
+            .environments
+            .read()
+            .await
+            .values()
+            .filter(|e| e.tenant_id == ctx.tenant_id && e.status != EnvironmentStatus::Destroyed)
+            .count();
+        if current_count >= limit {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("tenant environment quota exceeded (max {limit})"),
+            ));
+        }
+    }
+
     let driver_kind = req.driver.unwrap_or(cfg.provisioner.default_driver);
     let allocation_mode = req
         .allocation_mode
@@ -543,6 +865,7 @@ async fn create_environment(
             allocation_mode,
             image_or_template: req.image_or_template,
             config: req.config,
+            is_admin: ctx.is_admin,
         })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;

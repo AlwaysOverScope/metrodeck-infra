@@ -1,9 +1,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use metrodeck_infra_drivers::tenant_pool_name;
 use metrodeck_infra_protocol::{
-    ComputeEnvironment, HostTelemetrySnapshot, InfraAuthConfig, InfraAuthMode, InfraConfig,
-    InfraInfo, InfraKind, InfraOidcConfig, InfraSession, MonitoringConfig, PowerActionResult,
-    UpdateResponse,
+    ComputeEnvironment, DockerDriverConfig, HostTelemetrySnapshot, InfraAuthConfig, InfraAuthMode,
+    InfraConfig, InfraInfo, InfraKind, InfraOidcConfig, InfraSession, LocalDriverConfig,
+    MonitoringConfig, PowerActionResult, UpdateResponse,
 };
 use metrodeck_infra_server::auth::{JwtClaims, sign_hs256_jwt};
 use metrodeck_infra_server::config::load_config;
@@ -230,6 +231,7 @@ async fn oidc_mode_enforces_strict_multi_tenant_isolation_and_admin_rbac() {
             client_id: "ae-infra".into(),
             audience: Some("ae-infra-api".into()),
             admin_groups: vec!["infra-admins".into()],
+            allowed_subjects: vec!["tenant-alice".into(), "tenant-bob".into()],
             hs256_secret: Some(secret.into()),
             ..Default::default()
         }),
@@ -246,7 +248,9 @@ async fn oidc_mode_enforces_strict_multi_tenant_isolation_and_admin_rbac() {
             iss: Some(issuer.into()),
             aud: Some(json!("ae-infra-api")),
             exp: Some(future_exp()),
+            nbf: None,
             email: Some("alice@example.com".into()),
+            email_verified: Some(true),
             groups: vec!["developers".into()],
             roles: vec![],
         },
@@ -259,7 +263,9 @@ async fn oidc_mode_enforces_strict_multi_tenant_isolation_and_admin_rbac() {
             iss: Some(issuer.into()),
             aud: Some(json!(["ae-infra-api", "other"])),
             exp: Some(future_exp()),
+            nbf: None,
             email: Some("bob@example.com".into()),
+            email_verified: Some(true),
             groups: vec!["developers".into()],
             roles: vec![],
         },
@@ -272,7 +278,9 @@ async fn oidc_mode_enforces_strict_multi_tenant_isolation_and_admin_rbac() {
             iss: Some(issuer.into()),
             aud: Some(json!("ae-infra-api")),
             exp: Some(future_exp()),
+            nbf: None,
             email: Some("ops@example.com".into()),
+            email_verified: Some(true),
             groups: vec!["infra-admins".into()],
             roles: vec![],
         },
@@ -285,7 +293,9 @@ async fn oidc_mode_enforces_strict_multi_tenant_isolation_and_admin_rbac() {
             iss: Some(issuer.into()),
             aud: Some(json!("ae-infra-api")),
             exp: Some(1000),
+            nbf: None,
             email: None,
+            email_verified: None,
             groups: vec![],
             roles: vec![],
         },
@@ -319,7 +329,7 @@ async fn oidc_mode_enforces_strict_multi_tenant_isolation_and_admin_rbac() {
     assert_eq!(env_a.tenant_id, "tenant-alice");
     assert_eq!(
         env_a.resource_pool.as_deref(),
-        Some("ae-tenant-tenant-alice")
+        Some(tenant_pool_name("ae-tenant", "tenant-alice").as_str())
     );
 
     // Tenant B provisions environment B1
@@ -334,7 +344,10 @@ async fn oidc_mode_enforces_strict_multi_tenant_isolation_and_admin_rbac() {
     assert_eq!(st, StatusCode::CREATED);
     let env_b: ComputeEnvironment = serde_json::from_value(env_b_val).unwrap();
     assert_eq!(env_b.tenant_id, "tenant-bob");
-    assert_eq!(env_b.resource_pool.as_deref(), Some("ae-tenant-tenant-bob"));
+    assert_eq!(
+        env_b.resource_pool.as_deref(),
+        Some(tenant_pool_name("ae-tenant", "tenant-bob").as_str())
+    );
 
     // Tenant A lists environments -> ONLY sees alice-vm!
     let (st, list_a_val) = send_json(
@@ -474,4 +487,278 @@ async fn oidc_mode_enforces_strict_multi_tenant_isolation_and_admin_rbac() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cors_restricts_origins_and_default_bind_is_loopback() {
+    let cfg_default = InfraConfig::default();
+    assert_eq!(cfg_default.bind, "127.0.0.1:8430");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = InfraConfig::default();
+    cfg.public_url = Some("https://infra.example.org/api".into());
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    let app = build_router(state);
+
+    for allowed in [
+        "tauri://localhost",
+        "https://tauri.localhost",
+        "http://localhost:5173",
+        "http://127.0.0.1:8430",
+        "https://homelab.tail9999.ts.net",
+        "https://infra.example.org",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(header::ORIGIN, allowed)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(allowed),
+            "expected origin {allowed} to be allowed"
+        );
+    }
+
+    // Disallowed origin gets no Access-Control-Allow-Origin
+    let evil_req = Request::builder()
+        .method(Method::GET)
+        .uri("/health")
+        .header(header::ORIGIN, "https://evil.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let evil_resp = app.clone().oneshot(evil_req).await.unwrap();
+    assert!(
+        evil_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+
+    // Non-browser caller without Origin passes normally
+    let no_origin_req = Request::builder()
+        .method(Method::GET)
+        .uri("/health")
+        .body(Body::empty())
+        .unwrap();
+    let no_origin_resp = app.clone().oneshot(no_origin_req).await.unwrap();
+    assert_eq!(no_origin_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn config_redacts_preserves_secrets_and_validates_dangerous_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let mut cfg = InfraConfig::default();
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::PairingToken,
+        pairing_token: Some("real-pairing-secret".into()),
+        pairing_token_env: None,
+        oidc: Some(InfraOidcConfig {
+            issuer_url: "https://auth.local".into(),
+            client_id: "cid".into(),
+            hs256_secret: Some("real-hs256-secret".into()),
+            ..Default::default()
+        }),
+    };
+
+    let state = InfraAppState::new(cfg, cfg_path.clone());
+    let app = build_router(state);
+
+    // GET /infra/v1/config redacts secrets
+    let (st, got_val) = send_json(
+        &app,
+        Method::GET,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let got: InfraConfig = serde_json::from_value(got_val).unwrap();
+    assert_eq!(got.auth.pairing_token.as_deref(), Some("[REDACTED]"));
+    assert_eq!(
+        got.auth.oidc.as_ref().unwrap().hs256_secret.as_deref(),
+        Some("[REDACTED]")
+    );
+
+    // PUT /infra/v1/config with "[REDACTED]" preserves real secrets on disk and in memory
+    let mut roundtrip = got.clone();
+    roundtrip.name = "Renamed Secure Node".into();
+    let (st, put_val) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&roundtrip).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let put_resp: InfraConfig = serde_json::from_value(put_val).unwrap();
+    assert_eq!(put_resp.auth.pairing_token.as_deref(), Some("[REDACTED]"));
+
+    let disk_cfg = load_config(&cfg_path).unwrap();
+    assert_eq!(
+        disk_cfg.auth.pairing_token.as_deref(),
+        Some("real-pairing-secret")
+    );
+    assert_eq!(
+        disk_cfg.auth.oidc.as_ref().unwrap().hs256_secret.as_deref(),
+        Some("real-hs256-secret")
+    );
+
+    // Reject disallowed upsc_bin
+    let mut bad_upsc = got.clone();
+    bad_upsc.monitoring.upsc_bin = "/bin/sh".into();
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_upsc).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Reject disallowed docker runtime
+    let mut bad_docker = got.clone();
+    bad_docker.provisioner.docker = Some(DockerDriverConfig {
+        runtime: "/usr/bin/python3".into(),
+        ..Default::default()
+    });
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_docker).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Reject invalid systemd_unit
+    let mut bad_unit = got.clone();
+    bad_unit.provisioner.local = Some(LocalDriverConfig {
+        systemd_unit: Some("foo.service; rm -rf /".into()),
+        ..Default::default()
+    });
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_unit).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Reject unsafe *_env prefix (host secret exfiltration)
+    let mut bad_env = got.clone();
+    bad_env.auth.pairing_token_env = Some("AWS_SECRET_ACCESS_KEY".into());
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_env).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Reject auth.mode = disabled with non-loopback bind
+    let mut bad_bind = got.clone();
+    bad_bind.auth.mode = InfraAuthMode::Disabled;
+    bad_bind.bind = "0.0.0.0:8430".into();
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_bind).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Reject untrusted caller release_url in /infra/v1/update
+    let (st, upd_val) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/update",
+        Some("real-pairing-secret"),
+        Some(json!({ "release_url": "https://evil.example/trojan", "dry_run": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let upd: UpdateResponse = serde_json::from_value(upd_val).unwrap();
+    assert_eq!(upd.status, "rejected");
+    assert!(!upd.updated);
+}
+
+#[tokio::test]
+async fn per_tenant_environment_quota_enforced_for_non_admins() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "quota-test-secret-32-bytes-long";
+    let issuer = "https://auth.quota.local";
+
+    let mut cfg = InfraConfig::default();
+    cfg.provisioner.max_envs_per_tenant = 2;
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::Oidc,
+        pairing_token: None,
+        pairing_token_env: None,
+        oidc: Some(InfraOidcConfig {
+            issuer_url: issuer.into(),
+            client_id: "quota-client".into(),
+            admin_subjects: vec!["admin-1".into()],
+            allowed_subjects: vec!["tenant-1".into()],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        }),
+    };
+
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    let app = build_router(state);
+
+    let tenant_tok = sign_hs256_jwt(
+        &JwtClaims {
+            sub: "tenant-1".into(),
+            iss: Some(issuer.into()),
+            aud: Some(json!("quota-client")),
+            exp: Some(future_exp()),
+            nbf: None,
+            email: None,
+            email_verified: None,
+            groups: vec![],
+            roles: vec![],
+        },
+        secret,
+    );
+
+    for i in 0..2 {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/infra/v1/environments",
+            Some(&tenant_tok),
+            Some(json!({ "name": format!("env-{i}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // 3rd environment exceeds quota -> 429 Too Many Requests
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/environments",
+        Some(&tenant_tok),
+        Some(json!({ "name": "env-overflow" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 }

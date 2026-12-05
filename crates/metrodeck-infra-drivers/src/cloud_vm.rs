@@ -25,24 +25,63 @@ impl CloudVmDriver {
         Self { config, http }
     }
 
+    fn validate_cloud_init_field(field: &str, value: &str) -> DriverResult<()> {
+        if value.is_empty() || value.len() > 128 {
+            return Err(DriverError::Config(format!(
+                "cloud_vm {field} must be 1..=128 characters"
+            )));
+        }
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(DriverError::Config(format!(
+                "cloud_vm {field} must not contain CR, LF, or NUL bytes"
+            )));
+        }
+        if !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@' | '|' | '/'))
+        {
+            return Err(DriverError::Config(format!(
+                "cloud_vm {field} contains disallowed characters"
+            )));
+        }
+        Ok(())
+    }
+
     /// Render a tenant-scoped cloud-init userdata script for bootstrapping `ae-infra` on a new VM.
-    pub fn render_cloud_init(&self, req: &ProvisionRequest, pool: &str) -> String {
+    pub fn render_cloud_init(&self, req: &ProvisionRequest, pool: &str) -> DriverResult<String> {
+        Self::validate_cloud_init_field("name", &req.name)?;
+        Self::validate_cloud_init_field("env_id", &req.env_id)?;
+        Self::validate_cloud_init_field("tenant_id", &req.tenant_id)?;
+        Self::validate_cloud_init_field("pool", pool)?;
+        let vendor = if self.config.vendor.is_empty() {
+            "custom"
+        } else {
+            Self::validate_cloud_init_field("vendor", &self.config.vendor)?;
+            self.config.vendor.as_str()
+        };
+
         if let Some(tpl) = &self.config.cloud_init_template {
-            return tpl
+            return Ok(tpl
                 .replace("{{TENANT_ID}}", &req.tenant_id)
                 .replace("{{ENV_ID}}", &req.env_id)
                 .replace("{{POOL}}", pool)
-                .replace("{{NAME}}", &req.name);
+                .replace("{{NAME}}", &req.name));
         }
-        format!(
+        let env_json = serde_json::to_string(&json!({
+            "env_id": req.env_id,
+            "tenant_id": req.tenant_id,
+            "pool": pool,
+            "vendor": vendor,
+        }))
+        .map_err(|e| DriverError::Config(format!("failed to serialize cloud-init env JSON: {e}")))?;
+        Ok(format!(
             "#cloud-config\n\
              package_update: true\n\
              write_files:\n\
              - path: /etc/auto-entity-infra/env.json\n\
                content: |\n\
-                 {{\"env_id\":\"{}\",\"tenant_id\":\"{}\",\"pool\":\"{}\",\"vendor\":\"{}\"}}\n",
-            req.env_id, req.tenant_id, pool, self.config.vendor
-        )
+                 {env_json}\n"
+        ))
     }
 
     async fn call_webhook(&self, url: Option<&str>, payload: &Value) -> DriverResult<Option<Value>> {
@@ -80,7 +119,7 @@ impl ComputeDriver for CloudVmDriver {
     async fn provision(&self, req: &ProvisionRequest) -> DriverResult<ComputeEnvironment> {
         let now = Utc::now();
         let pool = tenant_pool_name("ae-tenant", &req.tenant_id);
-        let cloud_init = self.render_cloud_init(req, &pool);
+        let cloud_init = self.render_cloud_init(req, &pool)?;
 
         let payload = json!({
             "action": "provision",
@@ -160,5 +199,57 @@ impl ComputeDriver for CloudVmDriver {
 
     async fn status(&self, env: &ComputeEnvironment) -> DriverResult<EnvironmentStatus> {
         Ok(env.status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrodeck_infra_protocol::SessionAllocationMode;
+
+    #[test]
+    fn rejects_yaml_injection_and_serializes_valid_json() {
+        let drv = CloudVmDriver::new(CloudVmDriverConfig {
+            vendor: "hetzner".into(),
+            region: "fsn1".into(),
+            ..Default::default()
+        });
+        let valid = ProvisionRequest {
+            env_id: "env-1".into(),
+            tenant_id: "auth0|alice@example.com".into(),
+            name: "my-vm".into(),
+            allocation_mode: SessionAllocationMode::VmPerSession,
+            image_or_template: None,
+            config: json!({}),
+            is_admin: false,
+        };
+        let pool = tenant_pool_name("ae-tenant", &valid.tenant_id);
+        let rendered = drv.render_cloud_init(&valid, &pool).unwrap();
+        assert!(rendered.starts_with("#cloud-config\n"));
+        let json_line = rendered.lines().last().unwrap().trim();
+        let parsed: Value = serde_json::from_str(json_line).unwrap();
+        assert_eq!(parsed["env_id"], "env-1");
+        assert_eq!(parsed["tenant_id"], "auth0|alice@example.com");
+        assert_eq!(parsed["vendor"], "hetzner");
+
+        // YAML newline injection in name
+        let bad_name = ProvisionRequest {
+            name: "vm\nruncmd:\n  - id".into(),
+            ..valid.clone()
+        };
+        assert!(drv.render_cloud_init(&bad_name, &pool).is_err());
+
+        // NUL byte or quote injection in tenant_id
+        let bad_tenant = ProvisionRequest {
+            tenant_id: "alice\"}\nruncmd: [id]".into(),
+            ..valid.clone()
+        };
+        assert!(drv.render_cloud_init(&bad_tenant, &pool).is_err());
+
+        let bad_nul = ProvisionRequest {
+            env_id: "env\0bad".into(),
+            ..valid
+        };
+        assert!(drv.render_cloud_init(&bad_nul, &pool).is_err());
     }
 }

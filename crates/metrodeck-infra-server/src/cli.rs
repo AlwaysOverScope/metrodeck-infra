@@ -41,7 +41,7 @@ impl From<CliAuthMode> for InfraAuthMode {
 #[derive(Debug, Parser)]
 #[command(name = "metrodeck-infra", version, about)]
 pub struct Cli {
-    /// Address and port to bind the HTTP/SSE API (e.g. `0.0.0.0:8430`).
+    /// Address and port to bind the HTTP/SSE API (e.g. `127.0.0.1:8430`).
     #[arg(long, env = "AE_INFRA_BIND")]
     pub bind: Option<String>,
 
@@ -96,4 +96,8 @@ pub struct Cli {
     /// Write a starter config file to `--config` and exit without starting the server.
     #[arg(long, default_value_t = false)]
     pub init_config: bool,
+
+    /// Allow binding to a non-loopback address when authentication is disabled (unsafe).
+    #[arg(long, default_value_t = false, env = "AE_INFRA_ALLOW_INSECURE_BIND")]
+    pub allow_insecure_bind: bool,
 }
