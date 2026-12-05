@@ -98,7 +98,14 @@ async fn main() -> Result<()> {
     }
 
     let bind_addr = cfg.bind.clone();
-    let state = InfraAppState::new(cfg.clone(), cli.config.clone());
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {bind_addr}"))?;
+    let local_addr = listener
+        .local_addr()
+        .context("failed to read local bound address")?;
+
+    let state = InfraAppState::new(cfg.clone(), cli.config.clone()).with_bound_addr(local_addr);
 
     // Background telemetry poller emitting live SSE updates.
     let bg_state = state.clone();
@@ -125,15 +132,12 @@ async fn main() -> Result<()> {
     metrodeck_infra_server::updater::spawn_auto_update_loop(state.clone());
 
     let router = build_router(state);
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .with_context(|| format!("failed to bind {bind_addr}"))?;
 
     tracing::info!(
         infra_id = %cfg.infra_id,
         kind = %cfg.kind,
         auth_mode = %cfg.auth.mode,
-        bind = %bind_addr,
+        bind = %local_addr,
         config = %cli.config.display(),
         "ae-infra listening"
     );

@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use metrodeck_infra_drivers::validate_and_resolve_https_url;
 use metrodeck_infra_protocol::{InfraAuthConfig, InfraAuthMode, InfraOidcConfig, TenantContext};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
@@ -15,12 +16,19 @@ use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
+use crate::routes::is_allowed_cors_origin;
 use crate::state::InfraAppState;
 
 const CLOCK_SKEW_SECS: i64 = 30;
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_JWKS_CACHE_ENTRIES: usize = 64;
+const OAUTH_CACHE_TTL: Duration = Duration::from_secs(300);
+const OAUTH_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_OAUTH_CACHE_ENTRIES: usize = 512;
+const GITHUB_PROBE_WINDOW: Duration = Duration::from_secs(60);
+const GITHUB_PROBE_MAX_PER_WINDOW: usize = 30;
 
 #[derive(Debug)]
 pub struct AuthError {
@@ -39,6 +47,13 @@ impl AuthError {
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
+            message: msg.into(),
+        }
+    }
+
+    pub fn too_many_requests(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
             message: msg.into(),
         }
     }
@@ -118,19 +133,41 @@ struct CachedOAuthIdentity {
     verified_email: Option<String>,
 }
 
-const OAUTH_CACHE_TTL: Duration = Duration::from_secs(300);
+#[derive(Clone)]
+enum CachedOAuthEntry {
+    Valid(CachedOAuthIdentity),
+    Invalid { fetched_at: Instant, reason: String },
+}
 
-/// Verifier supporting multi-provider OIDC Discovery + JWKS (RS256), HMAC-SHA256 (HS256),
-/// and GitHub OAuth REST verification with RBAC (Admins vs Sandboxed Members).
+impl CachedOAuthEntry {
+    fn fetched_at(&self) -> Instant {
+        match self {
+            Self::Valid(v) => v.fetched_at,
+            Self::Invalid { fetched_at, .. } => *fetched_at,
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        match self {
+            Self::Valid(v) => v.fetched_at.elapsed() >= OAUTH_CACHE_TTL,
+            Self::Invalid { fetched_at, .. } => fetched_at.elapsed() >= OAUTH_NEGATIVE_CACHE_TTL,
+        }
+    }
+}
+
+/// Verifier supporting multi-provider OIDC Discovery + JWKS (RS256), primary-only HMAC-SHA256 (HS256),
+/// and audience-bound GitHub OAuth REST verification with RBAC (Admins vs Sandboxed Members).
 pub struct OidcVerifier {
     http: reqwest::Client,
     jwks_cache: RwLock<HashMap<String, CachedJwks>>,
-    oauth_cache: RwLock<HashMap<String, CachedOAuthIdentity>>,
+    oauth_cache: RwLock<HashMap<String, CachedOAuthEntry>>,
+    github_probe_timestamps: Mutex<VecDeque<Instant>>,
 }
 
 impl OidcVerifier {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -138,7 +175,67 @@ impl OidcVerifier {
             http,
             jwks_cache: RwLock::new(HashMap::new()),
             oauth_cache: RwLock::new(HashMap::new()),
+            github_probe_timestamps: Mutex::new(VecDeque::new()),
         }
+    }
+
+    async fn insert_jwks_bounded(&self, key: String, keys: Vec<JwkKey>) {
+        let mut cache = self.jwks_cache.write().await;
+        cache.retain(|_, v| v.fetched_at.elapsed() < JWKS_CACHE_TTL);
+        while cache.len() >= MAX_JWKS_CACHE_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        cache.insert(
+            key,
+            CachedJwks {
+                fetched_at: Instant::now(),
+                keys,
+            },
+        );
+    }
+
+    async fn insert_oauth_bounded(&self, key: String, entry: CachedOAuthEntry) {
+        let mut cache = self.oauth_cache.write().await;
+        cache.retain(|_, v| !v.is_expired());
+        while cache.len() >= MAX_OAUTH_CACHE_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at())
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        cache.insert(key, entry);
+    }
+
+    async fn acquire_github_probe_slot(&self) -> Result<(), AuthError> {
+        let mut guard = self.github_probe_timestamps.lock().await;
+        let now = Instant::now();
+        while let Some(&front) = guard.front() {
+            if now.duration_since(front) >= GITHUB_PROBE_WINDOW {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        if guard.len() >= GITHUB_PROBE_MAX_PER_WINDOW {
+            return Err(AuthError::too_many_requests(
+                "GitHub OAuth verification rate limit exceeded; retry shortly",
+            ));
+        }
+        guard.push_back(now);
+        Ok(())
     }
 
     async fn fetch_jwks_for(
@@ -166,9 +263,12 @@ impl OidcVerifier {
                 "{}/.well-known/openid-configuration",
                 issuer_url.trim_end_matches('/')
             );
+            let validated_discovery = validate_and_resolve_https_url(&discovery_url, true)
+                .await
+                .map_err(|e| AuthError::unauthorized(format!("OIDC discovery URL rejected: {e}")))?;
             let resp = self
                 .http
-                .get(&discovery_url)
+                .get(validated_discovery)
                 .send()
                 .await
                 .map_err(|e| AuthError::unauthorized(format!("OIDC discovery failed: {e}")))?;
@@ -184,9 +284,12 @@ impl OidcVerifier {
             doc.jwks_uri
         };
 
+        let validated_jwks = validate_and_resolve_https_url(&jwks_uri, true)
+            .await
+            .map_err(|e| AuthError::unauthorized(format!("JWKS URL rejected: {e}")))?;
         let resp = self
             .http
-            .get(&jwks_uri)
+            .get(validated_jwks)
             .send()
             .await
             .map_err(|e| AuthError::unauthorized(format!("JWKS fetch failed: {e}")))?;
@@ -201,14 +304,7 @@ impl OidcVerifier {
             .await
             .map_err(|e| AuthError::unauthorized(format!("invalid JWKS JSON: {e}")))?;
 
-        let mut cache = self.jwks_cache.write().await;
-        cache.insert(
-            cache_key,
-            CachedJwks {
-                fetched_at: Instant::now(),
-                keys: jwks.keys.clone(),
-            },
-        );
+        self.insert_jwks_bounded(cache_key, jwks.keys.clone()).await;
         Ok(jwks.keys)
     }
 
@@ -241,85 +337,156 @@ impl OidcVerifier {
         token: &str,
         oidc: &InfraOidcConfig,
     ) -> Result<TenantContext, AuthError> {
-        let token_hash = hash_token_hex(token);
+        let oauth_app = resolve_github_oauth_app(oidc);
+        if oauth_app.is_none() && !oidc.allow_unverified_github_pat {
+            return Err(AuthError::unauthorized(
+                "GitHub OAuth requires github_client_id + github_client_secret for audience verification (or explicit allow_unverified_github_pat = true)",
+            ));
+        }
+
+        let cache_scope = oauth_app
+            .as_ref()
+            .map(|(cid, _)| cid.as_str())
+            .unwrap_or("pat");
+        let token_hash = hash_token_hex(&format!("{cache_scope}:{token}"));
         let cached = {
             let cache = self.oauth_cache.read().await;
             cache
                 .get(&token_hash)
-                .filter(|c| c.fetched_at.elapsed() < OAUTH_CACHE_TTL)
+                .filter(|c| !c.is_expired())
                 .cloned()
         };
 
-        let ident = if let Some(c) = cached {
-            c
-        } else {
-            let resp = self
-                .http
-                .get("https://api.github.com/user")
-                .header(header::USER_AGENT, "ae-infra-oidc")
-                .header(header::ACCEPT, "application/vnd.github+json")
-                .bearer_auth(token)
-                .send()
-                .await
-                .map_err(|e| AuthError::unauthorized(format!("GitHub OAuth check failed: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(AuthError::unauthorized(format!(
-                    "GitHub rejected OAuth token (HTTP {})",
-                    resp.status().as_u16()
-                )));
+        let ident = match cached {
+            Some(CachedOAuthEntry::Valid(c)) => c,
+            Some(CachedOAuthEntry::Invalid { reason, .. }) => {
+                return Err(AuthError::unauthorized(reason));
             }
-            let user_val: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| AuthError::unauthorized(format!("Invalid GitHub user JSON: {e}")))?;
-            let id_num = user_val
-                .get("id")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| AuthError::unauthorized("GitHub user response missing id"))?;
+            None => {
+                self.acquire_github_probe_slot().await?;
 
-            // Always fetch verified emails from /user/emails instead of trusting unverified /user.email.
-            let mut verified_email = None;
-            if let Ok(er) = self
-                .http
-                .get("https://api.github.com/user/emails")
-                .header(header::USER_AGENT, "ae-infra-oidc")
-                .header(header::ACCEPT, "application/vnd.github+json")
-                .bearer_auth(token)
-                .send()
-                .await
-            {
-                if er.status().is_success() {
-                    if let Ok(arr) = er.json::<Vec<serde_json::Value>>().await {
-                        verified_email = arr
-                            .iter()
-                            .find(|e| {
-                                e.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
-                                    && e.get("verified")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false)
-                            })
-                            .or_else(|| {
-                                arr.iter().find(|e| {
-                                    e.get("verified")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false)
+                let id_num: u64 = if let Some((client_id, client_secret)) = oauth_app {
+                    validate_github_client_id(&client_id)?;
+                    // Verify audience binding: token MUST belong to this configured GitHub OAuth app.
+                    let check_url =
+                        format!("https://api.github.com/applications/{client_id}/token");
+                    let resp = self
+                        .http
+                        .post(&check_url)
+                        .header(header::USER_AGENT, "ae-infra-oidc")
+                        .header(header::ACCEPT, "application/vnd.github+json")
+                        .basic_auth(&client_id, Some(&client_secret))
+                        .json(&json!({ "access_token": token }))
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            AuthError::unauthorized(format!("GitHub OAuth check failed: {e}"))
+                        })?;
+                    if !resp.status().is_success() {
+                        let reason = format!(
+                            "GitHub rejected OAuth token for configured app (HTTP {})",
+                            resp.status().as_u16()
+                        );
+                        self.insert_oauth_bounded(
+                            token_hash,
+                            CachedOAuthEntry::Invalid {
+                                fetched_at: Instant::now(),
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await;
+                        return Err(AuthError::unauthorized(reason));
+                    }
+                    let app_val: serde_json::Value = resp.json().await.map_err(|e| {
+                        AuthError::unauthorized(format!("Invalid GitHub app token JSON: {e}"))
+                    })?;
+                    app_val
+                        .pointer("/user/id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| {
+                            AuthError::unauthorized("GitHub app token response missing /user/id")
+                        })?
+                } else {
+                    // Explicitly opted-in unverified PAT mode (`allow_unverified_github_pat = true`).
+                    let resp = self
+                        .http
+                        .get("https://api.github.com/user")
+                        .header(header::USER_AGENT, "ae-infra-oidc")
+                        .header(header::ACCEPT, "application/vnd.github+json")
+                        .bearer_auth(token)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            AuthError::unauthorized(format!("GitHub OAuth check failed: {e}"))
+                        })?;
+                    if !resp.status().is_success() {
+                        let reason = format!(
+                            "GitHub rejected OAuth token (HTTP {})",
+                            resp.status().as_u16()
+                        );
+                        self.insert_oauth_bounded(
+                            token_hash,
+                            CachedOAuthEntry::Invalid {
+                                fetched_at: Instant::now(),
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await;
+                        return Err(AuthError::unauthorized(reason));
+                    }
+                    let user_val: serde_json::Value = resp.json().await.map_err(|e| {
+                        AuthError::unauthorized(format!("Invalid GitHub user JSON: {e}"))
+                    })?;
+                    user_val
+                        .get("id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| AuthError::unauthorized("GitHub user response missing id"))?
+                };
+
+                // Always fetch verified emails from /user/emails instead of trusting unverified /user.email.
+                let mut verified_email = None;
+                if let Ok(er) = self
+                    .http
+                    .get("https://api.github.com/user/emails")
+                    .header(header::USER_AGENT, "ae-infra-oidc")
+                    .header(header::ACCEPT, "application/vnd.github+json")
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                {
+                    if er.status().is_success() {
+                        if let Ok(arr) = er.json::<Vec<serde_json::Value>>().await {
+                            verified_email = arr
+                                .iter()
+                                .find(|e| {
+                                    e.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
+                                        && e.get("verified")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false)
                                 })
-                            })
-                            .and_then(|e| e.get("email").and_then(|v| v.as_str()))
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
+                                .or_else(|| {
+                                    arr.iter().find(|e| {
+                                        e.get("verified")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false)
+                                    })
+                                })
+                                .and_then(|e| e.get("email").and_then(|v| v.as_str()))
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
                     }
                 }
-            }
 
-            let created = CachedOAuthIdentity {
-                fetched_at: Instant::now(),
-                sub: format!("github:{id_num}"),
-                verified_email,
-            };
-            let mut cache = self.oauth_cache.write().await;
-            cache.insert(token_hash, created.clone());
-            created
+                let created = CachedOAuthIdentity {
+                    fetched_at: Instant::now(),
+                    sub: format!("github:{id_num}"),
+                    verified_email,
+                };
+                self.insert_oauth_bounded(token_hash, CachedOAuthEntry::Valid(created.clone()))
+                    .await;
+                created
+            }
         };
 
         // Use only the immutable numeric GitHub user ID (`github:{id}`), never mutable `github:{login}`.
@@ -332,6 +499,9 @@ impl OidcVerifier {
             ident.verified_email,
             email_verified,
             Vec::new(),
+            false,
+            Some("github"),
+            None,
         )
     }
 
@@ -366,9 +536,9 @@ impl OidcVerifier {
 
         match header.alg.as_str() {
             "HS256" => {
-                if matched.is_asymmetric {
+                if !matched.allow_hs256 {
                     return Err(AuthError::unauthorized(
-                        "HS256 is not permitted for asymmetric OIDC issuer",
+                        "HS256 is only permitted on the primary issuer when an HS256 secret is explicitly configured and no JWKS/asymmetric IdP is in use",
                     ));
                 }
                 let secret = resolve_hs256_secret(oidc).ok_or_else(|| {
@@ -454,8 +624,8 @@ impl OidcVerifier {
             }
         }
 
-        let expected_iss = matched.issuer_url.trim().trim_end_matches('/');
-        let actual_iss = claims.iss.as_deref().unwrap_or("").trim_end_matches('/');
+        let expected_iss = normalize_issuer_url(&matched.issuer_url);
+        let actual_iss = normalize_issuer_url(claims.iss.as_deref().unwrap_or(""));
         if expected_iss.is_empty() || actual_iss != expected_iss {
             return Err(AuthError::unauthorized("JWT issuer mismatch"));
         }
@@ -488,9 +658,10 @@ impl OidcVerifier {
             }
         }
 
-        // Scope tenant_id / subject for secondary trusted_providers to prevent cross-issuer `sub` collisions.
+        // Scope tenant_id / subject for secondary trusted_providers using canonical issuer scope
+        // (`<provider>:<sha256(issuer_url)[..12]>:<sub>`) so distinct IdPs sharing a provider label never collide.
         let scoped_sub = match matched.provider_scope {
-            Some(ref provider) => format!("{provider}:{}", claims.sub),
+            Some(ref scope) => format!("{scope}:{}", claims.sub),
             None => claims.sub.clone(),
         };
         let subs = vec![scoped_sub.clone()];
@@ -502,6 +673,9 @@ impl OidcVerifier {
             claims.email,
             email_verified,
             groups,
+            matched.is_primary,
+            matched.provider_scope.as_deref(),
+            Some(exp),
         )
     }
 }
@@ -517,12 +691,52 @@ fn hash_token_hex(token: &str) -> String {
     out
 }
 
+pub fn normalize_issuer_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        let scheme = url.scheme().to_ascii_lowercase();
+        if let Some(host) = url.host_str() {
+            let host_lower = host.to_ascii_lowercase();
+            let port_str = match (scheme.as_str(), url.port()) {
+                ("https", Some(443)) | ("http", Some(80)) | (_, None) => String::new(),
+                (_, Some(p)) => format!(":{p}"),
+            };
+            let path = url.path().trim_end_matches('/');
+            return format!("{scheme}://{host_lower}{port_str}{path}");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Canonical collision-free scope prefix for a secondary `TrustedIdentityProvider`:
+/// `<sanitized_provider>:<sha256(normalized_issuer_url)[..12]>`.
+pub fn canonical_issuer_scope(provider: &str, issuer_url: &str) -> String {
+    let label: String = provider
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let label = label.trim_matches('-');
+    let label = if label.is_empty() { "oidc" } else { label };
+    let normalized = normalize_issuer_url(issuer_url);
+    let hash = hash_token_hex(&normalized);
+    format!("{label}:{}", &hash[..12])
+}
+
 struct MatchedIssuer {
     issuer_url: String,
     expected_audience: Option<String>,
     jwks_uri: Option<String>,
     provider_scope: Option<String>,
-    is_asymmetric: bool,
+    is_primary: bool,
+    allow_hs256: bool,
 }
 
 fn non_empty_opt(val: Option<&str>) -> Option<String> {
@@ -531,22 +745,7 @@ fn non_empty_opt(val: Option<&str>) -> Option<String> {
         .map(String::from)
 }
 
-fn is_asymmetric_provider_or_issuer(
-    issuer_url: &str,
-    provider: Option<&str>,
-    jwks_uri: Option<&str>,
-) -> bool {
-    if jwks_uri.map(str::trim).is_some_and(|u| !u.is_empty()) {
-        return true;
-    }
-    if let Some(p) = provider.map(|s| s.trim().to_ascii_lowercase()) {
-        if matches!(
-            p.as_str(),
-            "google" | "gitlab" | "microsoft" | "entra" | "azuread" | "github" | "okta" | "auth0"
-        ) {
-            return true;
-        }
-    }
+fn is_well_known_asymmetric_issuer(issuer_url: &str) -> bool {
     if let Ok(url) = reqwest::Url::parse(issuer_url.trim()) {
         if let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) {
             if host == "accounts.google.com"
@@ -570,23 +769,27 @@ fn select_trusted_issuer(
     oidc: &InfraOidcConfig,
     token_iss: Option<&str>,
 ) -> Result<MatchedIssuer, AuthError> {
-    let actual = token_iss.unwrap_or("").trim().trim_end_matches('/');
+    let actual = normalize_issuer_url(token_iss.unwrap_or(""));
     if actual.is_empty() {
         return Err(AuthError::unauthorized("JWT missing required 'iss' claim"));
     }
 
-    let primary = oidc.issuer_url.trim().trim_end_matches('/');
+    let primary = normalize_issuer_url(&oidc.issuer_url);
     if !primary.is_empty() && actual == primary {
         let expected_audience = non_empty_opt(oidc.audience.as_deref())
             .or_else(|| non_empty_opt(Some(oidc.client_id.as_str())));
-        let is_asymmetric =
-            is_asymmetric_provider_or_issuer(&oidc.issuer_url, None, oidc.jwks_uri.as_deref());
+        // Default RS256/JWKS-only! Permit HS256 ONLY on the primary issuer when an HS256 secret
+        // is explicitly configured, jwks_uri is unset, and the issuer is not a well-known asymmetric IdP.
+        let allow_hs256 = resolve_hs256_secret(oidc).is_some()
+            && non_empty_opt(oidc.jwks_uri.as_deref()).is_none()
+            && !is_well_known_asymmetric_issuer(&oidc.issuer_url);
         return Ok(MatchedIssuer {
             issuer_url: oidc.issuer_url.clone(),
             expected_audience,
             jwks_uri: oidc.jwks_uri.clone(),
             provider_scope: None,
-            is_asymmetric,
+            is_primary: true,
+            allow_hs256,
         });
     }
 
@@ -594,28 +797,20 @@ fn select_trusted_issuer(
         if !tp.enabled {
             continue;
         }
-        let tp_iss = tp.issuer_url.trim().trim_end_matches('/');
+        let tp_iss = normalize_issuer_url(&tp.issuer_url);
         if !tp_iss.is_empty() && actual == tp_iss {
             let expected_audience = non_empty_opt(tp.audience.as_deref())
                 .or_else(|| non_empty_opt(tp.client_id.as_deref()))
                 .or_else(|| non_empty_opt(oidc.audience.as_deref()));
-            let scope = tp.provider.trim().to_ascii_lowercase();
-            let scope = if scope.is_empty() {
-                "provider".to_string()
-            } else {
-                scope
-            };
-            let is_asymmetric = is_asymmetric_provider_or_issuer(
-                &tp.issuer_url,
-                Some(&tp.provider),
-                tp.jwks_uri.as_deref(),
-            );
+            let scope = canonical_issuer_scope(&tp.provider, &tp.issuer_url);
+            // NEVER permit HS256 for any secondary trusted_provider (RS256/JWKS only!).
             return Ok(MatchedIssuer {
                 issuer_url: tp.issuer_url.clone(),
                 expected_audience,
                 jwks_uri: tp.jwks_uri.clone(),
                 provider_scope: Some(scope),
-                is_asymmetric,
+                is_primary: false,
+                allow_hs256: false,
             });
         }
     }
@@ -625,6 +820,7 @@ fn select_trusted_issuer(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn authorize_identity(
     oidc: &InfraOidcConfig,
     primary_sub: &str,
@@ -632,6 +828,9 @@ fn authorize_identity(
     email: Option<String>,
     email_verified: bool,
     groups: Vec<String>,
+    is_primary_issuer: bool,
+    issuer_scope: Option<&str>,
+    exp: Option<i64>,
 ) -> Result<TenantContext, AuthError> {
     let has_explicit_admins = !oidc.admin_subjects.is_empty()
         || !oidc.admin_emails.is_empty()
@@ -665,9 +864,20 @@ fn authorize_identity(
             .iter()
             .any(|ae| ae.eq_ignore_ascii_case(em))
     });
-    let admin_group_match = groups
-        .iter()
-        .any(|g| oidc.admin_groups.iter().any(|ag| ag == g));
+    // Issuer-bound admin_groups: unscoped group names only match the primary issuer;
+    // secondary issuers must match an explicitly issuer-scoped `<scope>:<group>` entry.
+    let admin_group_match = if is_primary_issuer {
+        groups
+            .iter()
+            .any(|g| oidc.admin_groups.iter().any(|ag| ag == g))
+    } else if let Some(scope) = issuer_scope {
+        groups.iter().any(|g| {
+            let scoped_group = format!("{scope}:{g}");
+            oidc.admin_groups.iter().any(|ag| ag == &scoped_group)
+        })
+    } else {
+        false
+    };
     let is_explicit_admin = admin_sub_match || admin_email_match || admin_group_match;
 
     let member_sub_match = oidc
@@ -705,6 +915,7 @@ fn authorize_identity(
         subject: Some(primary_sub.to_string()),
         email: verified_email.map(String::from),
         groups,
+        exp,
     })
 }
 
@@ -712,6 +923,38 @@ impl Default for OidcVerifier {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn validate_github_client_id(client_id: &str) -> Result<(), AuthError> {
+    let trimmed = client_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(AuthError::unauthorized(
+            "invalid github_client_id configuration",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_github_oauth_app(oidc: &InfraOidcConfig) -> Option<(String, String)> {
+    let client_id = non_empty_opt(oidc.github_client_id.as_deref()).or_else(|| {
+        oidc.trusted_providers
+            .iter()
+            .find(|p| p.enabled && p.provider.eq_ignore_ascii_case("github"))
+            .and_then(|p| non_empty_opt(p.client_id.as_deref()))
+    })?;
+    let client_secret = non_empty_opt(oidc.github_client_secret.as_deref()).or_else(|| {
+        oidc.github_client_secret_env
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|env_name| std::env::var(env_name).ok())
+            .filter(|v| !v.is_empty())
+    })?;
+    Some((client_id, client_secret))
 }
 
 fn resolve_hs256_secret(oidc: &InfraOidcConfig) -> Option<String> {
@@ -757,19 +1000,55 @@ pub async fn authenticate_request(
     parts: &Parts,
     state: &InfraAppState,
 ) -> Result<TenantContext, AuthError> {
-    let auth_cfg = state.config.read().await.auth.clone();
+    let cfg = state.config.read().await.clone();
+    let auth_cfg = &cfg.auth;
 
     match auth_cfg.mode {
-        InfraAuthMode::Disabled => Ok(TenantContext {
-            tenant_id: "shared".to_string(),
-            is_admin: true,
-            auth_mode: InfraAuthMode::Disabled,
-            subject: None,
-            email: None,
-            groups: vec!["admins".to_string()],
-        }),
+        InfraAuthMode::Disabled => {
+            // INFRA-R2-C1: Block drive-by browser CSRF/CORS mutations against default loopback Disabled nodes.
+            if matches!(
+                parts.method,
+                Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+            ) {
+                let mut origin_explicitly_allowed = false;
+                if let Some(origin_hdr) = parts.headers.get(header::ORIGIN) {
+                    let origin_str = origin_hdr.to_str().map_err(|_| {
+                        AuthError::forbidden("invalid Origin header on mutating request")
+                    })?;
+                    if !is_allowed_cors_origin(
+                        origin_str,
+                        cfg.public_url.as_deref(),
+                        &cfg.allowed_cors_origins,
+                    ) {
+                        return Err(AuthError::forbidden(
+                            "cross-origin mutating request rejected in disabled auth mode",
+                        ));
+                    }
+                    origin_explicitly_allowed = true;
+                }
+                if let Some(sfs_hdr) = parts.headers.get("sec-fetch-site") {
+                    let sfs = sfs_hdr.to_str().map_err(|_| {
+                        AuthError::forbidden("invalid Sec-Fetch-Site header on mutating request")
+                    })?;
+                    if sfs.trim().eq_ignore_ascii_case("cross-site") && !origin_explicitly_allowed {
+                        return Err(AuthError::forbidden(
+                            "cross-site mutating request rejected in disabled auth mode",
+                        ));
+                    }
+                }
+            }
+            Ok(TenantContext {
+                tenant_id: "shared".to_string(),
+                is_admin: true,
+                auth_mode: InfraAuthMode::Disabled,
+                subject: None,
+                email: None,
+                groups: vec!["admins".to_string()],
+                exp: None,
+            })
+        }
         InfraAuthMode::PairingToken => {
-            let expected = resolve_pairing_token(&auth_cfg).ok_or_else(|| {
+            let expected = resolve_pairing_token(auth_cfg).ok_or_else(|| {
                 AuthError::unauthorized("pairing_token auth enabled but no token is configured")
             })?;
             let provided = extract_bearer_token(parts)
@@ -786,6 +1065,7 @@ pub async fn authenticate_request(
                 subject: Some("owner".to_string()),
                 email: None,
                 groups: vec!["admins".to_string()],
+                exp: None,
             })
         }
         InfraAuthMode::Oidc => {
@@ -859,31 +1139,131 @@ mod tests {
             .as_secs() as i64
     }
 
+    fn generate_ephemeral_rsa_keypair() -> Option<(ring::signature::RsaKeyPair, JwkKey)> {
+        let der = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-outform",
+                "DER",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?
+            .stdout;
+        let kp = ring::signature::RsaKeyPair::from_pkcs8(&der).ok()?;
+        let pub_comps = kp.public().as_ref();
+        // Extract modulus and exponent via ring's RsaPublicKeyComponents::from(kp.public())?
+        // Instead use openssl -pubout -text to extract n & e cleanly.
+        let mut child = std::process::Command::new("openssl")
+            .args(["pkey", "-inform", "DER", "-pubout", "-text", "-noout"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        {
+            use std::io::Write;
+            child.stdin.as_mut()?.write_all(&der).ok()?;
+        }
+        let out = child.wait_with_output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let _ = pub_comps;
+        let text = String::from_utf8(out.stdout).ok()?;
+        let after_mod = text.split("Modulus:").nth(1)?;
+        let mod_block = after_mod.split("Exponent:").next()?;
+        let hex_digits: String = mod_block
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
+        let mut mod_bytes = Vec::with_capacity(hex_digits.len() / 2);
+        for chunk in hex_digits.as_bytes().chunks_exact(2) {
+            let s = std::str::from_utf8(chunk).ok()?;
+            mod_bytes.push(u8::from_str_radix(s, 16).ok()?);
+        }
+        while mod_bytes.first() == Some(&0) {
+            mod_bytes.remove(0);
+        }
+        let e_bytes: [u8; 3] = [0x01, 0x00, 0x01]; // 65537
+        let jwk = JwkKey {
+            kid: Some("test-rsa-kid".into()),
+            kty: "RSA".into(),
+            n: Some(URL_SAFE_NO_PAD.encode(&mod_bytes)),
+            e: Some(URL_SAFE_NO_PAD.encode(e_bytes)),
+        };
+        Some((kp, jwk))
+    }
+
+    fn sign_rs256_jwt(claims: &JwtClaims, kp: &ring::signature::RsaKeyPair, kid: &str) -> String {
+        let header_json = format!(r#"{{"alg":"RS256","typ":"JWT","kid":"{kid}"}}"#);
+        let payload_json = serde_json::to_string(claims).expect("serialize claims");
+        let header_b64 = URL_SAFE_NO_PAD.encode(header_json.as_bytes());
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let rng = ring::rand::SystemRandom::new();
+        let mut sig = vec![0u8; kp.public().modulus_len()];
+        kp.sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &rng,
+            signing_input.as_bytes(),
+            &mut sig,
+        )
+        .expect("sign rs256");
+        let sig_b64 = URL_SAFE_NO_PAD.encode(&sig);
+        format!("{signing_input}.{sig_b64}")
+    }
+
     #[tokio::test]
     async fn rbac_separates_explicit_admins_from_sandboxed_members_and_supports_multi_issuer() {
         let secret = "test-shared-hs256-secret";
+        let partner_iss = "https://auth.partner.local";
+        let partner_scope = canonical_issuer_scope("partner", partner_iss);
         let oidc = InfraOidcConfig {
             issuer_url: "https://auth.primary.local".into(),
             client_id: "auto-entity-client".into(),
+            admin_groups: vec!["infra-admins".into()],
             admin_emails: vec!["owner@example.com".into()],
             admin_subjects: vec!["sub-owner".into()],
             allowed_emails: vec!["friend@example.com".into()],
-            allowed_subjects: vec!["partner:sub-friend".into()],
-            trusted_providers: vec![TrustedIdentityProvider {
-                provider: "partner".into(),
-                issuer_url: "https://auth.partner.local".into(),
-                client_id: Some("partner-client".into()),
-                audience: None,
-                jwks_uri: None,
-                enabled: true,
-            }],
+            allowed_subjects: vec![format!("{partner_scope}:sub-friend")],
+            trusted_providers: vec![
+                TrustedIdentityProvider {
+                    provider: "partner".into(),
+                    issuer_url: partner_iss.into(),
+                    client_id: Some("partner-client".into()),
+                    audience: None,
+                    jwks_uri: None,
+                    enabled: true,
+                },
+                TrustedIdentityProvider {
+                    provider: "custom_oidc".into(),
+                    issuer_url: "https://idp-a.example.org".into(),
+                    client_id: Some("client-a".into()),
+                    audience: None,
+                    jwks_uri: None,
+                    enabled: true,
+                },
+                TrustedIdentityProvider {
+                    provider: "custom_oidc".into(),
+                    issuer_url: "https://idp-b.example.org".into(),
+                    client_id: Some("client-b".into()),
+                    audience: None,
+                    jwks_uri: None,
+                    enabled: true,
+                },
+            ],
             hs256_secret: Some(secret.into()),
             ..Default::default()
         };
         let verifier = OidcVerifier::new();
         let future_exp = now_secs() + 3600;
 
-        // 1. Owner via Primary -> Admin
+        // 1. Owner via Primary (HS256 explicitly configured on primary without jwks_uri) -> Admin
         let owner_jwt = sign_hs256_jwt(
             &JwtClaims {
                 sub: "sub-owner".into(),
@@ -901,25 +1281,101 @@ mod tests {
         let owner_ctx = verifier.verify_bearer(&owner_jwt, &oidc).await.unwrap();
         assert!(owner_ctx.is_admin);
         assert_eq!(owner_ctx.tenant_id, "sub-owner");
+        assert_eq!(owner_ctx.exp, Some(future_exp));
 
-        // 2. Friend via Partner (trusted secondary issuer) -> Sandboxed non-admin Member with scoped tenant_id
-        let friend_jwt = sign_hs256_jwt(
+        // 2. HS256 MUST BE REJECTED for secondary trusted_providers (INFRA-R2-H4) -> 401
+        let friend_hs256 = sign_hs256_jwt(
             &JwtClaims {
                 sub: "sub-friend".into(),
-                iss: Some("https://auth.partner.local".into()),
+                iss: Some(partner_iss.into()),
                 aud: Some(json!("partner-client")),
                 exp: Some(future_exp),
                 nbf: None,
                 email: Some("friend@example.com".into()),
                 email_verified: Some(true),
-                groups: vec![],
+                groups: vec!["infra-admins".into()],
                 roles: vec![],
             },
             secret,
         );
-        let friend_ctx = verifier.verify_bearer(&friend_jwt, &oidc).await.unwrap();
-        assert!(!friend_ctx.is_admin);
-        assert_eq!(friend_ctx.tenant_id, "partner:sub-friend");
+        assert_eq!(
+            verifier.verify_bearer(&friend_hs256, &oidc).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2b. Secondary trusted_provider verified via RS256 JWKS -> canonical scoped tenant_id,
+        // and secondary "infra-admins" group does NOT grant primary admin!
+        if let Some((rsa_kp, jwk)) = generate_ephemeral_rsa_keypair() {
+            verifier
+                .insert_jwks_bounded(partner_iss.to_string(), vec![jwk.clone()])
+                .await;
+            let friend_rs256 = sign_rs256_jwt(
+                &JwtClaims {
+                    sub: "sub-friend".into(),
+                    iss: Some(partner_iss.into()),
+                    aud: Some(json!("partner-client")),
+                    exp: Some(future_exp),
+                    nbf: None,
+                    email: Some("friend@example.com".into()),
+                    email_verified: Some(true),
+                    // Attempting to claim primary admin_groups from secondary IdP must NOT grant admin!
+                    groups: vec!["infra-admins".into()],
+                    roles: vec![],
+                },
+                &rsa_kp,
+                "test-rsa-kid",
+            );
+            let friend_ctx = verifier.verify_bearer(&friend_rs256, &oidc).await.unwrap();
+            assert!(!friend_ctx.is_admin);
+            assert_eq!(friend_ctx.tenant_id, format!("{partner_scope}:sub-friend"));
+
+            // Two secondary IdPs both labeled "custom_oidc" produce distinct tenant_ids for the same `sub`!
+            let scope_a = canonical_issuer_scope("custom_oidc", "https://idp-a.example.org");
+            let scope_b = canonical_issuer_scope("custom_oidc", "https://idp-b.example.org");
+            assert_ne!(scope_a, scope_b);
+            let mut open_multi = oidc.clone();
+            open_multi.allowed_subjects.push(format!("{scope_a}:shared-sub"));
+            open_multi.allowed_subjects.push(format!("{scope_b}:shared-sub"));
+            verifier
+                .insert_jwks_bounded("https://idp-a.example.org".into(), vec![jwk.clone()])
+                .await;
+            verifier
+                .insert_jwks_bounded("https://idp-b.example.org".into(), vec![jwk])
+                .await;
+            let tok_a = sign_rs256_jwt(
+                &JwtClaims {
+                    sub: "shared-sub".into(),
+                    iss: Some("https://idp-a.example.org".into()),
+                    aud: Some(json!("client-a")),
+                    exp: Some(future_exp),
+                    nbf: None,
+                    email: None,
+                    email_verified: None,
+                    groups: vec![],
+                    roles: vec![],
+                },
+                &rsa_kp,
+                "test-rsa-kid",
+            );
+            let tok_b = sign_rs256_jwt(
+                &JwtClaims {
+                    sub: "shared-sub".into(),
+                    iss: Some("https://idp-b.example.org".into()),
+                    aud: Some(json!("client-b")),
+                    exp: Some(future_exp),
+                    nbf: None,
+                    email: None,
+                    email_verified: None,
+                    groups: vec![],
+                    roles: vec![],
+                },
+                &rsa_kp,
+                "test-rsa-kid",
+            );
+            let ctx_a = verifier.verify_bearer(&tok_a, &open_multi).await.unwrap();
+            let ctx_b = verifier.verify_bearer(&tok_b, &open_multi).await.unwrap();
+            assert_ne!(ctx_a.tenant_id, ctx_b.tenant_id);
+        }
 
         // 3. Stranger from Primary -> 403 Forbidden
         let stranger_jwt = sign_hs256_jwt(
@@ -956,6 +1412,47 @@ mod tests {
         );
         let err = verifier.verify_bearer(&rogue_jwt, &oidc).await.unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn github_oauth_rejects_unverified_pat_by_default_and_bounds_caches() {
+        let verifier = OidcVerifier::new();
+        let oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "cid".into(),
+            allow_github_oauth: true,
+            allow_unverified_github_pat: false,
+            ..Default::default()
+        };
+        // Without github_client_id + github_client_secret and allow_unverified_github_pat=false,
+        // raw opaque GitHub tokens are rejected immediately with 401 (confused-deputy defense).
+        let err = verifier
+            .verify_bearer("gho_fake_third_party_token", &oidc)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(err.message.contains("github_client_id"));
+
+        // Verify JWKS and OAuth caches enforce hard bounds.
+        for i in 0..(MAX_JWKS_CACHE_ENTRIES + 20) {
+            verifier
+                .insert_jwks_bounded(format!("https://idp-{i}.example.com"), vec![])
+                .await;
+        }
+        assert!(verifier.jwks_cache.read().await.len() <= MAX_JWKS_CACHE_ENTRIES);
+
+        for i in 0..(MAX_OAUTH_CACHE_ENTRIES + 40) {
+            verifier
+                .insert_oauth_bounded(
+                    format!("tok-{i}"),
+                    CachedOAuthEntry::Invalid {
+                        fetched_at: Instant::now(),
+                        reason: "bad".into(),
+                    },
+                )
+                .await;
+        }
+        assert!(verifier.oauth_cache.read().await.len() <= MAX_OAUTH_CACHE_ENTRIES);
     }
 
     #[tokio::test]
@@ -1116,8 +1613,8 @@ mod tests {
         assert!(!open_ctx.is_admin);
         assert_eq!(open_ctx.tenant_id, "some-user");
 
-        // 6. Cross-issuer `sub` collision: secondary provider using primary's `sub-admin`
-        // gets scoped to `partner:sub-admin` and CANNOT match primary's `admin_subjects = ["sub-admin"]`!
+        // 6. Cross-issuer `sub` collision: secondary provider using HS256 is rejected with 401
+        // (and even under RS256 its canonical scope `<provider>:<hash>:sub-admin` cannot match primary's `sub-admin`!).
         let cross_issuer_spoof = sign_hs256_jwt(
             &JwtClaims {
                 sub: "sub-admin".into(),
@@ -1138,7 +1635,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .status,
-            StatusCode::FORBIDDEN
+            StatusCode::UNAUTHORIZED
         );
 
         // 7. HS256 rejected for asymmetric issuers (Google / jwks_uri configured) -> 401

@@ -24,8 +24,8 @@ BINARY_SOURCE=""
 RELEASE_URL_BASE="${AE_INFRA_RELEASE_URL_BASE:-https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest/download}"
 INSTALL_BIN="/usr/local/bin/metrodeck-infra"
 CONFIG_DIR="/etc/auto-entity-infra"
-CONFIG_PATH="${CONFIG_DIR}/config.toml"
 STATE_DIR="/var/lib/auto-entity-infra"
+CONFIG_PATH="${STATE_DIR}/config.toml"
 SERVICE_PATH="/etc/systemd/system/ae-infra.service"
 SERVICE_USER="ae-infra"
 
@@ -117,6 +117,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+PORT_NUM="${BIND##*:}"
+if [[ ! "${PORT_NUM}" =~ ^[0-9]+$ ]] || (( PORT_NUM < 1 || PORT_NUM > 65535 )); then
+  echo "[metrodeck-infra] Invalid port in --bind '${BIND}': must be an integer in 1..=65535." >&2
+  exit 1
+fi
+
 is_loopback_bind() {
   case "$1" in
     127.*:*|\[::1\]:*|localhost:*) return 0 ;;
@@ -169,7 +175,9 @@ if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
 fi
 
 mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
-chmod 0700 "${CONFIG_DIR}"
+chown root:"${SERVICE_USER}" "${CONFIG_DIR}"
+chmod 0750 "${CONFIG_DIR}"
+chown "${SERVICE_USER}:${SERVICE_USER}" "${STATE_DIR}"
 chmod 0750 "${STATE_DIR}"
 
 TMP_DIR="$(mktemp -d)"
@@ -183,18 +191,22 @@ if [[ -n "${BINARY_SOURCE}" ]]; then
   echo "[metrodeck-infra] Installing local binary from ${BINARY_SOURCE} -> ${INSTALL_BIN}"
   install -m 0755 "${BINARY_SOURCE}" "${INSTALL_BIN}"
 else
+  if [[ "${RELEASE_URL_BASE}" != https://* ]]; then
+    echo "[metrodeck-infra] Refusing install: RELEASE_URL_BASE must use https://" >&2
+    exit 1
+  fi
   ASSET_NAME="metrodeck-infra-linux-${TARGET_ARCH}"
   DOWNLOAD_URL="${RELEASE_URL_BASE}/${ASSET_NAME}"
   TMP_BIN="${TMP_DIR}/${ASSET_NAME}"
   TMP_SUMS="${TMP_DIR}/SHA256SUMS.txt"
 
   echo "[metrodeck-infra] Downloading ${DOWNLOAD_URL}..."
-  curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_BIN}"
+  curl --proto '=https' --tlsv1.2 -fsSL "${DOWNLOAD_URL}" -o "${TMP_BIN}"
 
   EXPECTED_SHA=""
-  if curl -fsSL "${RELEASE_URL_BASE}/SHA256SUMS.txt" -o "${TMP_SUMS}" 2>/dev/null; then
+  if curl --proto '=https' --tlsv1.2 -fsSL "${RELEASE_URL_BASE}/SHA256SUMS.txt" -o "${TMP_SUMS}" 2>/dev/null; then
     EXPECTED_SHA="$(awk -v name="${ASSET_NAME}" '$2 == name || $2 == ("*" name) { print $1; exit }' "${TMP_SUMS}" || true)"
-  elif curl -fsSL "${DOWNLOAD_URL}.sha256" -o "${TMP_SUMS}" 2>/dev/null; then
+  elif curl --proto '=https' --tlsv1.2 -fsSL "${DOWNLOAD_URL}.sha256" -o "${TMP_SUMS}" 2>/dev/null; then
     EXPECTED_SHA="$(awk '{ print $1; exit }' "${TMP_SUMS}" || true)"
   fi
 
@@ -269,7 +281,9 @@ else
   echo "[ae-infra] Existing configuration preserved at ${CONFIG_PATH}"
   chmod 0600 "${CONFIG_PATH}"
 fi
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_DIR}" "${STATE_DIR}"
+chown root:"${SERVICE_USER}" "${CONFIG_DIR}"
+chmod 0750 "${CONFIG_DIR}"
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "${STATE_DIR}"
 
 cat > "${SERVICE_PATH}" <<'UNIT'
 [Unit]
@@ -281,7 +295,7 @@ Wants=network-online.target
 Type=simple
 User=ae-infra
 Group=ae-infra
-ExecStart=/usr/local/bin/metrodeck-infra --config /etc/auto-entity-infra/config.toml
+ExecStart=/usr/local/bin/metrodeck-infra --config /var/lib/auto-entity-infra/config.toml
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info
@@ -291,8 +305,14 @@ WorkingDirectory=/var/lib/auto-entity-infra
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/etc/auto-entity-infra /var/lib/auto-entity-infra
+ReadWritePaths=/var/lib/auto-entity-infra
 PrivateTmp=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
@@ -307,7 +327,6 @@ else
   echo "[ae-infra] systemd not detected; start manually with: ${INSTALL_BIN} --config ${CONFIG_PATH}"
 fi
 
-PORT_NUM="${BIND##*:}"
 if [[ "${OPEN_PORT}" == "true" ]]; then
   if command -v ufw >/dev/null 2>&1; then
     echo "[ae-infra] Opening TCP port ${PORT_NUM} via ufw..."

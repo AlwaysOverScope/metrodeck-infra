@@ -62,7 +62,7 @@ jobs:
 
   publish:
     needs: [test, build]
-    if: always() && !cancelled() && github.event_name != 'pull_request' && needs.test.result == 'success' && needs.build.result != 'failure'
+    if: startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' && needs.build.result == 'success'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -124,8 +124,8 @@ jobs:
           ### 1-Line Homelab / Linux Node Installer
 
           \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sudo bash -s -- \\
-            --mode host-node --auth pairing-token --pairing-token "<secret>" --bind 0.0.0.0:8430
+          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sudo AE_INFRA_PAIRING_TOKEN="<secret>" bash -s -- \\
+            --mode host-node --auth pairing-token --bind 0.0.0.0:8430
           \`\`\`
 
           ### Direct Downloads
@@ -147,14 +147,8 @@ jobs:
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" artifacts/* --clobber
-            gh release edit "${TAG}" --title "MetroDeck Infra ${TAG}" --notes-file /tmp/infra-notes.md
-            STALE="$(gh release view "${TAG}" --json assets --jq '.assets[].name | select(endswith(".sha256"))' || true)"
-            if [ -n "${STALE}" ]; then
-              while IFS= read -r asset; do
-                [ -n "${asset}" ] && gh release delete-asset "${TAG}" "${asset}" --yes || true
-              done <<< "${STALE}"
-            fi
+            echo "Release ${TAG} already exists; refusing to overwrite immutable version tag assets." >&2
+            exit 1
           else
             gh release create "${TAG}" artifacts/* \
               --title "MetroDeck Infra ${TAG}" \

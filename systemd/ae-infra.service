@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=simple
 User=ae-infra
 Group=ae-infra
-ExecStart=/usr/local/bin/metrodeck-infra --config /etc/auto-entity-infra/config.toml
+ExecStart=/usr/local/bin/metrodeck-infra --config /var/lib/auto-entity-infra/config.toml
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info
@@ -20,8 +20,14 @@ WorkingDirectory=/var/lib/auto-entity-infra
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/etc/auto-entity-infra /var/lib/auto-entity-infra
+ReadWritePaths=/var/lib/auto-entity-infra
 PrivateTmp=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

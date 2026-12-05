@@ -100,9 +100,21 @@ pub struct InfraOidcConfig {
     /// Additional OAuth/OIDC providers accepted on this Infra (Google, GitHub, GitLab, Microsoft, Authentik, Keycloak, etc.).
     #[serde(default)]
     pub trusted_providers: Vec<TrustedIdentityProvider>,
-    /// Allow verifying standard GitHub OAuth bearer tokens (`gho_...`/`ghu_...`) via `https://api.github.com/user`.
+    /// Allow verifying standard GitHub OAuth bearer tokens (`gho_...`/`ghu_...`) via GitHub API.
     #[serde(default)]
     pub allow_github_oauth: bool,
+    /// GitHub OAuth App client ID used with `POST /applications/{client_id}/token` to verify audience binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_client_id: Option<String>,
+    /// GitHub OAuth App client secret (prefer `github_client_secret_env` in production).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_client_secret: Option<String>,
+    /// Environment variable (`AE_INFRA_*`) holding the GitHub OAuth App client secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_client_secret_env: Option<String>,
+    /// Explicitly allow unverified opaque GitHub PATs via `/user` when no GitHub OAuth app secret is configured (unsafe; default false).
+    #[serde(default)]
+    pub allow_unverified_github_pat: bool,
     /// Optional explicit JWKS URL override (otherwise fetched from `{issuer_url}/.well-known/openid-configuration`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
@@ -611,6 +623,9 @@ pub struct InfraConfig {
     pub bind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    /// Explicit additional browser origins allowed by CORS and CSRF checks (e.g. `https://my-node.tail1234.ts.net`).
+    #[serde(default)]
+    pub allowed_cors_origins: Vec<String>,
     #[serde(default)]
     pub auth: InfraAuthConfig,
     #[serde(default)]
@@ -641,6 +656,7 @@ impl Default for InfraConfig {
             kind: InfraKind::HostNode,
             bind: default_bind_addr(),
             public_url: None,
+            allowed_cors_origins: Vec::new(),
             auth: InfraAuthConfig::default(),
             monitoring: MonitoringConfig::default(),
             power_policy: PowerPolicyConfig::default(),
@@ -919,6 +935,9 @@ pub struct TenantContext {
     pub email: Option<String>,
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Optional JWT expiration timestamp (Unix seconds) used to close long-lived SSE streams upon expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
 }
 
 /// Request payload for `POST /infra/v1/update`.
@@ -982,6 +1001,7 @@ mod tests {
             kind: InfraKind::ControlPlane,
             bind: "0.0.0.0:8430".into(),
             public_url: None,
+            allowed_cors_origins: vec![],
             auth: InfraAuthConfig {
                 mode: InfraAuthMode::Oidc,
                 pairing_token: None,
@@ -997,6 +1017,10 @@ mod tests {
                     allowed_emails: vec!["member@example.com".into()],
                     trusted_providers: vec![],
                     allow_github_oauth: false,
+                    github_client_id: None,
+                    github_client_secret: None,
+                    github_client_secret_env: None,
+                    allow_unverified_github_pat: false,
                     jwks_uri: None,
                     hs256_secret_env: None,
                     hs256_secret: None,

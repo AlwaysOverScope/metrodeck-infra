@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use crate::{ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name};
+use crate::{
+    ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
+    validate_and_resolve_https_url, validate_digitalocean_api_url,
+};
 
 /// DigitalOcean Droplets v2 API compute driver.
 pub struct DigitalOceanDriver {
@@ -19,10 +22,18 @@ pub struct DigitalOceanDriver {
 impl DigitalOceanDriver {
     pub fn new(config: DigitalOceanDriverConfig) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { config, http }
+    }
+
+    async fn validated_base_url(&self) -> DriverResult<String> {
+        let base = self.config.api_url.trim().trim_end_matches('/');
+        validate_digitalocean_api_url(base)?;
+        validate_and_resolve_https_url(base, false).await?;
+        Ok(base.to_string())
     }
 
     fn resolve_token(&self) -> DriverResult<String> {
@@ -89,10 +100,8 @@ impl DigitalOceanDriver {
 
     async fn send_action(&self, droplet_id: u64, action_type: &str) -> DriverResult<()> {
         let token = self.resolve_token()?;
-        let url = format!(
-            "{}/droplets/{droplet_id}/actions",
-            self.config.api_url.trim_end_matches('/')
-        );
+        let base = self.validated_base_url().await?;
+        let url = format!("{base}/droplets/{droplet_id}/actions");
         let resp = self
             .http
             .post(&url)
@@ -123,7 +132,8 @@ impl ComputeDriver for DigitalOceanDriver {
         let pool = tenant_pool_name("ae-tenant", &req.tenant_id);
         let (region, size, image) = self.resolve_provision_spec(req);
 
-        let url = format!("{}/droplets", self.config.api_url.trim_end_matches('/'));
+        let base = self.validated_base_url().await?;
+        let url = format!("{base}/droplets");
         let payload = json!({
             "name": format!("ae-{}-{}", pool, req.name),
             "region": region,
@@ -197,10 +207,8 @@ impl ComputeDriver for DigitalOceanDriver {
     async fn destroy(&self, env: &ComputeEnvironment) -> DriverResult<()> {
         let token = self.resolve_token()?;
         let id = Self::droplet_id(env)?;
-        let url = format!(
-            "{}/droplets/{id}",
-            self.config.api_url.trim_end_matches('/')
-        );
+        let base = self.validated_base_url().await?;
+        let url = format!("{base}/droplets/{id}");
         let resp = self
             .http
             .delete(&url)
@@ -220,10 +228,8 @@ impl ComputeDriver for DigitalOceanDriver {
     async fn status(&self, env: &ComputeEnvironment) -> DriverResult<EnvironmentStatus> {
         let token = self.resolve_token()?;
         let id = Self::droplet_id(env)?;
-        let url = format!(
-            "{}/droplets/{id}",
-            self.config.api_url.trim_end_matches('/')
-        );
+        let base = self.validated_base_url().await?;
+        let url = format!("{base}/droplets/{id}");
         let resp = self
             .http
             .get(&url)

@@ -10,9 +10,12 @@
 
 use std::cmp::Ordering;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use metrodeck_infra_drivers::{
+    validate_and_resolve_https_url, validate_https_url_ssrf, validate_https_url_sync_dns,
+};
 use metrodeck_infra_protocol::{InfraUpdatePolicy, UpdateRequest, UpdateResponse};
 use base64::Engine;
 use chrono::Utc;
@@ -24,6 +27,10 @@ use serde_json::Value;
 use crate::state::InfraAppState;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MAX_BINARY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 1024 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 
 /// Validate `owner/repo` strictly against `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`.
 pub fn validate_github_repo(repo: &str) -> Result<(), String> {
@@ -53,29 +60,64 @@ pub fn validate_github_repo(repo: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate that a URL uses HTTPS, has a host, and has no embedded credentials.
+/// Validate that a URL uses HTTPS, has a host, has no embedded credentials,
+/// and does not target loopback, private, link-local, metadata, unspecified, or mapped/NAT64 IPs.
 pub fn validate_https_url(raw: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw.trim())
-        .map_err(|e| format!("invalid URL '{}': {e}", raw.trim()))?;
-    if url.scheme() != "https" {
-        return Err(format!("URL '{}' must use https://", raw.trim()));
-    }
-    if url.host_str().is_none() {
-        return Err(format!("URL '{}' missing host", raw.trim()));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("URL must not contain embedded credentials".into());
-    }
-    Ok(url)
+    validate_https_url_ssrf(raw, false).map_err(|e| e.to_string())
 }
 
-/// Validate caller-provided `release_url` against the configured `github_repo` or `manifest_url` origin.
-pub fn validate_release_url(raw_url: &str, policy: &InfraUpdatePolicy) -> Result<reqwest::Url, String> {
-    let url = validate_https_url(raw_url)?;
-    if url
+fn check_redirect_target(url: &reqwest::Url, hops: usize) -> Result<(), String> {
+    if hops >= MAX_REDIRECT_HOPS {
+        return Err(format!("too many redirects (max {MAX_REDIRECT_HOPS})"));
+    }
+    validate_https_url_sync_dns(url.as_str(), false)
+        .map(|_| ())
+        .map_err(|e| format!("redirect target rejected: {e}"))
+}
+
+fn build_updater_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if let Err(reason) = check_redirect_target(attempt.url(), attempt.previous().len()) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ));
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .timeout(timeout)
+        .user_agent(format!("ae-infra/{VERSION}"))
+        .build()
+        .map_err(|e| format!("http client init: {e}"))
+}
+
+fn has_encoded_or_raw_traversal(raw_url: &str, parsed: &reqwest::Url) -> bool {
+    let lower_path = parsed.path().to_ascii_lowercase();
+    let lower_raw = raw_url.to_ascii_lowercase();
+    if lower_path.contains("%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c")
+        || lower_path.contains('\\')
+        || lower_raw.contains("%2e%2e")
+        || lower_raw.contains("%2f..")
+        || lower_raw.contains("..%2f")
+        || lower_raw.contains("%5c")
+    {
+        return true;
+    }
+    parsed
         .path_segments()
         .is_some_and(|mut segs| segs.any(|s| s == ".." || s == "."))
-    {
+}
+
+/// Validate caller-provided or manifest-provided `release_url` against the configured
+/// `github_repo` or `manifest_url` origin, rejecting path traversal (raw or percent-encoded)
+/// and private/metadata/loopback IPs.
+pub fn validate_release_url(raw_url: &str, policy: &InfraUpdatePolicy) -> Result<reqwest::Url, String> {
+    let url = validate_https_url(raw_url)?;
+    if has_encoded_or_raw_traversal(raw_url, &url) {
         return Err("release_url must not contain path traversal segments".into());
     }
 
@@ -321,31 +363,60 @@ fn asset_matches_platform(name: &str) -> bool {
     os_ok && arch_ok && !lower.ends_with(".sha256") && !lower.ends_with(".sig")
 }
 
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(format!(
+                "response size {len} exceeds maximum allowed {max_bytes} bytes"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("response stream error: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "response exceeded maximum allowed size of {max_bytes} bytes"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn fetch_companion_sha256(
     client: &reqwest::Client,
     checksum_url: &str,
     asset_name: Option<&str>,
 ) -> Option<String> {
-    if validate_https_url(checksum_url).is_err() {
+    if validate_and_resolve_https_url(checksum_url, false)
+        .await
+        .is_err()
+    {
         return None;
     }
     let resp = client.get(checksum_url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let text = resp.text().await.ok()?;
+    let bytes = read_bounded_bytes(resp, MAX_CHECKSUM_BYTES).await.ok()?;
+    let text = String::from_utf8(bytes).ok()?;
     parse_sha256_checksum(&text, asset_name)
 }
 
 pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<ResolvedRelease>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent(format!("ae-infra/{VERSION}"))
-        .build()
-        .map_err(|e| format!("http client init: {e}"))?;
+    let client = build_updater_http_client(Duration::from_secs(12))?;
 
     if let Some(manifest) = policy.manifest_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        validate_https_url(manifest)?;
+        validate_and_resolve_https_url(manifest, false)
+            .await
+            .map_err(|e| e.to_string())?;
         let resp = client
             .get(manifest)
             .send()
@@ -354,7 +425,9 @@ pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<R
         if !resp.status().is_success() {
             return Err(format!("manifest returned HTTP {}", resp.status().as_u16()));
         }
-        let val: Value = resp.json().await.map_err(|e| format!("manifest JSON error: {e}"))?;
+        let body = read_bounded_bytes(resp, MAX_CHECKSUM_BYTES).await?;
+        let val: Value =
+            serde_json::from_slice(&body).map_err(|e| format!("manifest JSON error: {e}"))?;
         let version = val
             .get("version")
             .or_else(|| val.get("tag_name"))
@@ -370,7 +443,11 @@ pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<R
             .and_then(|v| v.as_str())
             .map(String::from);
         if let Some(ref dl) = download_url {
-            validate_https_url(dl)?;
+            // Enforce same-origin / configured github_repo + SSRF + DNS check on manifest download_url.
+            validate_release_url(dl, policy)?;
+            validate_and_resolve_https_url(dl, false)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         let mut sha256 = val
             .pointer(&format!("/platforms/{key}/sha256"))
@@ -396,6 +473,9 @@ pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<R
     }
     validate_github_repo(repo)?;
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    validate_and_resolve_https_url(&url, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let resp = client
         .get(&url)
         .send()
@@ -427,7 +507,7 @@ pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<R
         .find(|a| asset_matches_platform(&a.name));
     let download_url = asset.map(|a| a.browser_download_url.clone());
     if let Some(ref dl) = download_url {
-        validate_https_url(dl)?;
+        validate_release_url(dl, policy)?;
     }
 
     let mut sha256 = None;
@@ -475,10 +555,7 @@ async fn fetch_sha256_for_download_url(client: &reqwest::Client, download_url: &
     None
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut ctx = Context::new(&SHA256);
-    ctx.update(bytes);
-    let digest = ctx.finish();
+fn digest_to_hex(digest: ring::digest::Digest) -> String {
     let mut out = String::with_capacity(64);
     for b in digest.as_ref() {
         out.push_str(&format!("{b:02x}"));
@@ -486,15 +563,59 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn validate_current_exe_path(path: &Path) -> Result<(), String> {
+    let lossy = path.to_string_lossy();
+    if lossy.ends_with(" (deleted)") {
+        return Err(
+            "refusing self-update: current_exe() points to a deleted binary; restart service first"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Atomically replace `binary_path` with `tmp_path` while preserving `<exe>.bak` via `fs::copy`
+/// so `binary_path` is never absent on disk even for an instant.
+fn atomic_swap_with_backup(binary_path: &Path, tmp_path: &Path) -> Result<(), String> {
+    let parent_dir = binary_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("cannot determine parent directory for {}", binary_path.display()))?;
+    let base_name = binary_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("metrodeck-infra");
+    let bak_path = parent_dir.join(format!("{base_name}.bak"));
+
+    if binary_path.exists() {
+        let bak_tmp = parent_dir.join(format!(".{base_name}.bak.tmp.{}", uuid::Uuid::new_v4()));
+        if let Err(e) = std::fs::copy(binary_path, &bak_tmp) {
+            let _ = std::fs::remove_file(&bak_tmp);
+            return Err(format!("backup existing binary: {e}"));
+        }
+        if let Err(e) = std::fs::rename(&bak_tmp, &bak_path) {
+            let _ = std::fs::remove_file(&bak_tmp);
+            return Err(format!("finalize backup binary: {e}"));
+        }
+    }
+
+    // Single atomic rename over binary_path (zero missing-binary window).
+    std::fs::rename(tmp_path, binary_path)
+        .map_err(|e| format!("atomic binary swap failed (original binary preserved): {e}"))?;
+
+    Ok(())
+}
+
 async fn download_and_swap_binary(
-    binary_path: &PathBuf,
+    binary_path: &Path,
     download_url: &str,
     expected_sha256: Option<&str>,
     ed25519_public_key_hex: Option<&str>,
 ) -> Result<(), String> {
+    validate_current_exe_path(binary_path)?;
     validate_https_url(download_url)?;
 
-    // Fail closed on missing or malformed SHA-256 digest.
+    // Fail closed on missing or malformed SHA-256 digest before touching the network.
     let expected_hex = expected_sha256
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -503,13 +624,13 @@ async fn download_and_swap_binary(
         })
         .and_then(validate_sha256_hex)?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .user_agent(format!("ae-infra/{VERSION}"))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
+    validate_and_resolve_https_url(download_url, false)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let resp = client
+    let client = build_updater_http_client(Duration::from_secs(90))?;
+
+    let mut resp = client
         .get(download_url)
         .send()
         .await
@@ -517,41 +638,12 @@ async fn download_and_swap_binary(
     if !resp.status().is_success() {
         return Err(format!("download returned HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("download body error: {e}"))?;
-    if bytes.len() < 1024 {
-        return Err("downloaded artifact looks unexpectedly small (< 1KB)".into());
-    }
-
-    let actual = sha256_hex(&bytes);
-    if !actual.eq_ignore_ascii_case(&expected_hex) {
-        return Err(format!(
-            "SHA-256 checksum mismatch (expected {expected_hex}, got {actual})"
-        ));
-    }
-
-    // Optional Ed25519 signature verification (fails closed when public key is configured).
-    if let Some(pk_hex) = ed25519_public_key_hex.map(str::trim).filter(|s| !s.is_empty()) {
-        let sig_url = format!("{download_url}.sig");
-        validate_https_url(&sig_url)?;
-        let sig_resp = client
-            .get(&sig_url)
-            .send()
-            .await
-            .map_err(|e| format!("Ed25519 signature fetch failed ({sig_url}): {e}"))?;
-        if !sig_resp.status().is_success() {
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_BINARY_BYTES {
             return Err(format!(
-                "Ed25519 signature endpoint returned HTTP {} ({sig_url})",
-                sig_resp.status().as_u16()
+                "download Content-Length {len} exceeds maximum allowed {MAX_BINARY_BYTES} bytes"
             ));
         }
-        let sig_bytes = sig_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Ed25519 signature body error: {e}"))?;
-        verify_ed25519_signature(pk_hex, &bytes, &sig_bytes)?;
     }
 
     // Stage binary with a unique filename inside binary_path.parent() with mode 0o755.
@@ -564,22 +656,38 @@ async fn download_and_swap_binary(
         .and_then(|n| n.to_str())
         .unwrap_or("metrodeck-infra");
     let tmp_path = parent_dir.join(format!(".{base_name}.new.{}", uuid::Uuid::new_v4()));
-    let bak_path = parent_dir.join(format!("{base_name}.bak"));
 
-    let stage_res: Result<(), String> = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o755);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("create staging binary {}: {e}", tmp_path.display()))?;
+
+    // Stream response chunks directly to tmp_path while computing SHA-256 with a strict 128 MiB cap.
+    let mut hasher = Context::new(&SHA256);
+    let mut total_bytes: usize = 0;
+    let stream_res: Result<(), String> = async {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("download body error: {e}"))?
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o755);
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_BINARY_BYTES {
+                return Err(format!(
+                    "downloaded artifact exceeds maximum allowed size of {MAX_BINARY_BYTES} bytes"
+                ));
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk)
+                .map_err(|e| format!("write staging binary {}: {e}", tmp_path.display()))?;
         }
-        let mut f = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("create staging binary {}: {e}", tmp_path.display()))?;
-        f.write_all(&bytes)
-            .map_err(|e| format!("write staging binary {}: {e}", tmp_path.display()))?;
-        f.sync_all()
+        file.sync_all()
             .map_err(|e| format!("fsync staging binary {}: {e}", tmp_path.display()))?;
         #[cfg(unix)]
         {
@@ -588,25 +696,72 @@ async fn download_and_swap_binary(
                 .map_err(|e| format!("chmod 0755 staging binary {}: {e}", tmp_path.display()))?;
         }
         Ok(())
-    })();
-    if let Err(err) = stage_res {
+    }
+    .await;
+    drop(file);
+
+    if let Err(err) = stream_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
 
-    if binary_path.exists() {
-        let _ = std::fs::remove_file(&bak_path);
-        if let Err(e) = std::fs::rename(binary_path, &bak_path) {
+    if total_bytes < 1024 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("downloaded artifact looks unexpectedly small (< 1KB)".into());
+    }
+
+    let actual = digest_to_hex(hasher.finish());
+    if !actual.eq_ignore_ascii_case(&expected_hex) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "SHA-256 checksum mismatch (expected {expected_hex}, got {actual})"
+        ));
+    }
+
+    // Optional Ed25519 signature verification (fails closed when public key is configured).
+    if let Some(pk_hex) = ed25519_public_key_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        let sig_url = format!("{download_url}.sig");
+        if let Err(err) = validate_and_resolve_https_url(&sig_url, false).await {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("backup existing binary: {e}"));
+            return Err(err.to_string());
+        }
+        let sig_resp = match client.get(&sig_url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Ed25519 signature fetch failed ({sig_url}): {e}"));
+            }
+        };
+        if !sig_resp.status().is_success() {
+            let status = sig_resp.status().as_u16();
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Ed25519 signature endpoint returned HTTP {status} ({sig_url})"
+            ));
+        }
+        let sig_bytes = match read_bounded_bytes(sig_resp, MAX_SIGNATURE_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Ed25519 signature body error: {e}"));
+            }
+        };
+        let payload = match std::fs::read(&tmp_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("read staging binary for Ed25519 verification: {e}"));
+            }
+        };
+        if let Err(e) = verify_ed25519_signature(pk_hex, &payload, &sig_bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
     }
-    if let Err(e) = std::fs::rename(&tmp_path, binary_path) {
+
+    if let Err(err) = atomic_swap_with_backup(binary_path, &tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
-        if bak_path.exists() {
-            let _ = std::fs::rename(&bak_path, binary_path);
-        }
-        return Err(format!("atomic binary swap failed (rolled back): {e}"));
+        return Err(err);
     }
 
     Ok(())
@@ -634,10 +789,42 @@ fn schedule_graceful_restart(binary_path: PathBuf) {
 }
 
 pub async fn execute_update(state: &InfraAppState, req: UpdateRequest) -> UpdateResponse {
+    // Serialize concurrent self-update calls to prevent staging/backup races.
+    let _update_guard = state.update_lock.lock().await;
+
     let policy = state.config.read().await.update_policy.clone();
-    let binary_path = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/metrodeck-infra"));
+    let binary_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            return UpdateResponse {
+                current_version: VERSION.to_string(),
+                target_version: req.target_version,
+                available_version: None,
+                binary_path: String::new(),
+                status: "failed".into(),
+                updated: false,
+                restart_scheduled: false,
+                rollback_supported: true,
+                message: format!("refusing self-update: failed to resolve current_exe(): {e}"),
+                checked_at: Utc::now(),
+            };
+        }
+    };
     let binary_path_str = binary_path.display().to_string();
+    if let Err(err) = validate_current_exe_path(&binary_path) {
+        return UpdateResponse {
+            current_version: VERSION.to_string(),
+            target_version: req.target_version,
+            available_version: None,
+            binary_path: binary_path_str,
+            status: "failed".into(),
+            updated: false,
+            restart_scheduled: false,
+            rollback_supported: true,
+            message: err,
+            checked_at: Utc::now(),
+        };
+    }
 
     if req.requested_by_client_version.is_some() && !policy.allow_client_ping_update {
         return UpdateResponse {
@@ -676,11 +863,7 @@ pub async fn execute_update(state: &InfraAppState, req: UpdateRequest) -> Update
         }
         // If caller supplied an allowed release_url without an explicit sha256, try fetching companion checksum.
         if sha256.is_none() && !req.dry_run {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(12))
-                .user_agent(format!("ae-infra/{VERSION}"))
-                .build()
-            {
+            if let Ok(client) = build_updater_http_client(Duration::from_secs(12)) {
                 sha256 = fetch_sha256_for_download_url(&client, raw_url).await;
             }
         }
@@ -956,6 +1139,62 @@ mod tests {
         );
         // Rejected: arbitrary host
         assert!(validate_release_url("https://evil.example.net/payload", &policy).is_err());
+        // Rejected: percent-encoded path traversal (%2e%2e / %2f)
+        assert!(
+            validate_release_url(
+                "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/%2e%2e/%2e%2e/attacker/evil/bin",
+                &policy
+            )
+            .is_err()
+        );
+        assert!(
+            validate_release_url(
+                "https://updates.example.com/%2e%2e/secret",
+                &policy
+            )
+            .is_err()
+        );
+        // Rejected: private / metadata IP targets on redirect hops
+        for bad_hop in [
+            "http://github.com/file",
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/bin",
+            "https://10.0.0.1/bin",
+            "https://[::ffff:169.254.169.254]/bin",
+        ] {
+            let u = reqwest::Url::parse(bad_hop).unwrap();
+            assert!(check_redirect_target(&u, 0).is_err());
+        }
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse("https://github.com/bin").unwrap(),
+                MAX_REDIRECT_HOPS
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_deleted_current_exe_and_preserves_backup_on_atomic_swap() {
+        assert!(validate_current_exe_path(Path::new("/usr/local/bin/metrodeck-infra")).is_ok());
+        assert!(
+            validate_current_exe_path(Path::new("/usr/local/bin/metrodeck-infra (deleted)"))
+                .is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("metrodeck-infra");
+        let staged = dir.path().join(".metrodeck-infra.new.test");
+        std::fs::write(&bin, b"old-binary-v1").unwrap();
+        std::fs::write(&staged, b"new-binary-v2").unwrap();
+
+        atomic_swap_with_backup(&bin, &staged).unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), b"new-binary-v2");
+        assert_eq!(
+            std::fs::read(dir.path().join("metrodeck-infra.bak")).unwrap(),
+            b"old-binary-v1"
+        );
+        assert!(!staged.exists());
     }
 
     #[test]
