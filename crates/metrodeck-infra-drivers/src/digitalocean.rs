@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use metrodeck_infra_protocol::{
@@ -9,8 +10,8 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::{
-    ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
-    validate_and_resolve_https_url, validate_digitalocean_api_url,
+    ComputeDriver, DriverError, DriverResult, ProvisionRequest, SsrfSafeDnsResolver,
+    tenant_pool_name, validate_and_resolve_https_url, validate_digitalocean_api_url,
 };
 
 /// DigitalOcean Droplets v2 API compute driver.
@@ -22,6 +23,7 @@ pub struct DigitalOceanDriver {
 impl DigitalOceanDriver {
     pub fn new(config: DigitalOceanDriverConfig) -> Self {
         let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(false)))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
             .build()

@@ -494,6 +494,85 @@ pub fn validate_https_url_sync_dns(
     Ok(url)
 }
 
+/// Custom `reqwest::dns::Resolve` wrapper that validates every resolved IP against `is_forbidden_ip`
+/// right before reqwest opens a TCP connection, eliminating DNS-rebinding TOCTOU races.
+#[derive(Debug, Clone, Copy)]
+pub struct SsrfSafeDnsResolver {
+    allow_private_lan: bool,
+}
+
+impl SsrfSafeDnsResolver {
+    pub fn new(allow_private_lan: bool) -> Self {
+        Self { allow_private_lan }
+    }
+
+    pub async fn resolve_host_checked(
+        &self,
+        host: &str,
+    ) -> Result<Vec<std::net::SocketAddr>, std::io::Error> {
+        let host_clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host_clean.is_empty()
+            || host_clean == "localhost"
+            || host_clean.ends_with(".localhost")
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("DNS resolution rejected forbidden loopback host '{host}'"),
+            ));
+        }
+        let unbracketed = host_clean
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host_clean);
+        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+            if is_forbidden_ip(ip, self.allow_private_lan) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("DNS resolution rejected forbidden IP address {ip}"),
+                ));
+            }
+            return Ok(vec![std::net::SocketAddr::new(ip, 0)]);
+        }
+
+        let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((unbracketed, 0))
+            .await?
+            .collect();
+        if resolved.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("DNS resolution returned no addresses for '{host}'"),
+            ));
+        }
+        for addr in &resolved {
+            if is_forbidden_ip(addr.ip(), self.allow_private_lan) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "host '{host}' resolved to forbidden IP address {}",
+                        addr.ip()
+                    ),
+                ));
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = *self;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolver
+                .resolve_host_checked(&host)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Validate `provisioner.digitalocean.api_url`: must be HTTPS targeting `api.digitalocean.com`.
 pub fn validate_digitalocean_api_url(raw: &str) -> DriverResult<reqwest::Url> {
     let url = validate_https_url_ssrf(raw, false)?;
@@ -722,5 +801,39 @@ mod tests {
         assert!(validate_digitalocean_api_url("https://api.digitalocean.com/v2").is_ok());
         assert!(validate_digitalocean_api_url("https://evil.example.com/v2").is_err());
         assert!(validate_digitalocean_api_url("http://api.digitalocean.com/v2").is_err());
+    }
+
+    #[tokio::test]
+    async fn ssrf_safe_dns_resolver_rejects_loopback_metadata_and_private_ips() {
+        let strict = SsrfSafeDnsResolver::new(false);
+        for bad in [
+            "localhost",
+            "sub.localhost",
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.5",
+        ] {
+            let err = strict.resolve_host_checked(bad).await.unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected strict resolver to reject '{bad}'"
+            );
+        }
+
+        // Public IP literal is accepted
+        let ok = strict.resolve_host_checked("93.184.216.34").await.unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].ip().to_string(), "93.184.216.34");
+
+        // Private LAN resolver allows RFC1918 but still blocks loopback & metadata
+        let lan = SsrfSafeDnsResolver::new(true);
+        assert!(lan.resolve_host_checked("192.168.1.50").await.is_ok());
+        assert!(lan.resolve_host_checked("169.254.169.254").await.is_err());
+        assert!(lan.resolve_host_checked("localhost").await.is_err());
     }
 }

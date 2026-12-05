@@ -1160,3 +1160,302 @@ async fn sse_filters_admin_events_and_closes_when_jwt_expires() {
     assert!(!text.contains("config.updated"), "non-admin must not receive config.updated: {text}");
     assert!(!text.contains("bob-secret"), "non-admin must not receive Tenant B event: {text}");
 }
+
+#[tokio::test]
+async fn host_header_validation_blocks_dns_rebinding_and_allows_loopback_and_public_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = InfraConfig::default(); // auth.mode = Disabled, bind = 127.0.0.1:8430
+    cfg.public_url = Some("https://infra.example.org/api".into());
+    cfg.monitoring.enable_gpu = false;
+    cfg.monitoring.enable_ups = false;
+
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    let app = build_router(state);
+
+    // DNS rebinding GET exfiltration attempts MUST be rejected with 403 Forbidden
+    for evil_host in [
+        "rebind.attacker.example:8430",
+        "rebind.attacker.example",
+        "evil.localhost:8430",
+        "127.0.0.1.evil.example:8430",
+        "infra.example.org:9999",
+        "user@localhost:8430",
+    ] {
+        for uri in ["/infra/v1/config", "/infra/v1/telemetry", "/health"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(header::HOST, evil_host)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected Host '{evil_host}' on {uri} to be rejected with 403"
+            );
+        }
+    }
+
+    // Duplicate Host headers must also be rejected with 403
+    let dup_req = Request::builder()
+        .method(Method::GET)
+        .uri("/health")
+        .header(header::HOST, "localhost:8430")
+        .header(header::HOST, "rebind.attacker.example:8430")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(dup_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Allowed Host headers: loopback forms + configured public_url host[:port]
+    for good_host in [
+        "127.0.0.1:8430",
+        "127.0.0.1",
+        "localhost:8430",
+        "localhost",
+        "[::1]:8430",
+        "[::1]",
+        "infra.example.org",
+        "infra.example.org:443",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(header::HOST, good_host)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "expected Host '{good_host}' to be allowed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn info_redacts_internal_metadata_when_unauthenticated_and_telemetry_uses_fresh_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = InfraConfig::default();
+    cfg.infra_id = "infra-redacted-1".into();
+    cfg.name = "Secure Node".into();
+    cfg.kind = InfraKind::ControlPlane;
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::PairingToken,
+        pairing_token: Some("secret-info-token".into()),
+        pairing_token_env: None,
+        oidc: Some(InfraOidcConfig {
+            issuer_url: "https://accounts.google.com".into(),
+            client_id: "google-cid".into(),
+            allow_github_oauth: true,
+            ..Default::default()
+        }),
+    };
+    cfg.monitoring.enable_gpu = false;
+    cfg.monitoring.enable_ups = false;
+
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    let app = build_router(state);
+
+    // Unauthenticated /infra/v1/info redacts endpoints, hostname, drivers, update details, OS/arch
+    let (st, unauth_val) = send_json(&app, Method::GET, "/infra/v1/info", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let unauth_info: InfraInfo = serde_json::from_value(unauth_val).unwrap();
+    assert_eq!(unauth_info.infra_id, "infra-redacted-1");
+    assert_eq!(unauth_info.name, "Secure Node");
+    assert_eq!(unauth_info.kind, InfraKind::ControlPlane);
+    assert_eq!(unauth_info.auth_mode, InfraAuthMode::PairingToken);
+    assert_eq!(
+        unauth_info.oidc_issuer.as_deref(),
+        Some("https://accounts.google.com")
+    );
+    assert_eq!(unauth_info.oidc_client_id.as_deref(), Some("google-cid"));
+    assert!(unauth_info.auth_providers.contains(&"google".to_string()));
+    assert!(unauth_info.auth_providers.contains(&"github".to_string()));
+    assert_eq!(unauth_info.protocol_version, "v1");
+    // Redacted fields
+    assert!(unauth_info.endpoints.is_empty());
+    assert!(unauth_info.hostname.is_empty());
+    assert!(unauth_info.drivers.is_empty());
+    assert!(unauth_info.allocation_modes.is_empty());
+    assert!(unauth_info.version.is_empty());
+    assert!(unauth_info.update_channel.is_empty());
+    assert!(!unauth_info.auto_update_enabled);
+    assert!(!unauth_info.allow_client_ping_update);
+    assert!(unauth_info.os.is_empty());
+    assert!(unauth_info.arch.is_empty());
+
+    // Authenticated /infra/v1/info returns full details
+    let (st, auth_val) = send_json(
+        &app,
+        Method::GET,
+        "/infra/v1/info",
+        Some("secret-info-token"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let auth_info: InfraInfo = serde_json::from_value(auth_val).unwrap();
+    assert!(!auth_info.hostname.is_empty());
+    assert!(!auth_info.drivers.is_empty());
+    assert!(!auth_info.version.is_empty());
+    assert!(!auth_info.os.is_empty());
+
+    // GET /infra/v1/telemetry caches snapshot for <5s so back-to-back calls return identical observed_at
+    let (st1, t1_val) = send_json(
+        &app,
+        Method::GET,
+        "/infra/v1/telemetry",
+        Some("secret-info-token"),
+        None,
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let t1: HostTelemetrySnapshot = serde_json::from_value(t1_val).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (st2, t2_val) = send_json(
+        &app,
+        Method::GET,
+        "/infra/v1/telemetry",
+        Some("secret-info-token"),
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let t2: HostTelemetrySnapshot = serde_json::from_value(t2_val).unwrap();
+    assert_eq!(
+        t1.observed_at, t2.observed_at,
+        "back-to-back telemetry calls within 5s must serve from fresh cache"
+    );
+}
+
+#[tokio::test]
+async fn sse_terminates_on_config_update_and_enforces_per_tenant_stream_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let mut cfg = InfraConfig::default();
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::PairingToken,
+        pairing_token: Some("initial-pair-token".into()),
+        pairing_token_env: None,
+        oidc: None,
+    };
+
+    let state = InfraAppState::new(cfg.clone(), cfg_path);
+    let app = build_router(state.clone());
+
+    // Open 8 concurrent SSE streams (max per tenant = 8)
+    let mut open_streams = Vec::new();
+    for _ in 0..8 {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/infra/v1/events")
+            .header(header::AUTHORIZATION, "Bearer initial-pair-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        open_streams.push(resp);
+    }
+
+    // 9th concurrent stream for the same tenant is rejected with 429 Too Many Requests
+    let req9 = Request::builder()
+        .method(Method::GET)
+        .uri("/infra/v1/events")
+        .header(header::AUTHORIZATION, "Bearer initial-pair-token")
+        .body(Body::empty())
+        .unwrap();
+    let resp9 = app.clone().oneshot(req9).await.unwrap();
+    assert_eq!(resp9.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Dropping one stream frees a slot immediately
+    let kept_stream = open_streams.pop().unwrap();
+    drop(open_streams);
+    let req_again = Request::builder()
+        .method(Method::GET)
+        .uri("/infra/v1/events")
+        .header(header::AUTHORIZATION, "Bearer initial-pair-token")
+        .body(Body::empty())
+        .unwrap();
+    let resp_again = app.clone().oneshot(req_again).await.unwrap();
+    assert_eq!(resp_again.status(), StatusCode::OK);
+
+    // Rotating pairing token via PUT /infra/v1/config must terminate existing SSE streams immediately
+    let mut rotated = cfg.clone();
+    rotated.auth.pairing_token = Some("rotated-pair-token".into());
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("initial-pair-token"),
+        Some(serde_json::to_value(&rotated).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        axum::body::to_bytes(kept_stream.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("SSE stream should terminate immediately upon config/auth update")
+    .unwrap();
+    drop(resp_again);
+}
+
+#[tokio::test]
+async fn put_config_none_clears_hs256_secret_while_redacted_preserves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let mut cfg = InfraConfig::default();
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::PairingToken,
+        pairing_token: Some("admin-pair-token".into()),
+        pairing_token_env: None,
+        oidc: Some(InfraOidcConfig {
+            issuer_url: "https://auth.example.local".into(),
+            client_id: "cid".into(),
+            hs256_secret: Some("super-secret-hs256".into()),
+            ..Default::default()
+        }),
+    };
+
+    let state = InfraAppState::new(cfg, cfg_path.clone());
+    let app = build_router(state);
+
+    // GET config returns redacted secret
+    let (st, got_val) = send_json(
+        &app,
+        Method::GET,
+        "/infra/v1/config",
+        Some("admin-pair-token"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut cleared: InfraConfig = serde_json::from_value(got_val).unwrap();
+    assert_eq!(
+        cleared.auth.oidc.as_ref().unwrap().hs256_secret.as_deref(),
+        Some("[REDACTED]")
+    );
+
+    // Explicitly setting hs256_secret = None MUST clear it on disk and in memory
+    cleared.auth.oidc.as_mut().unwrap().hs256_secret = None;
+    let (st, put_val) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("admin-pair-token"),
+        Some(serde_json::to_value(&cleared).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let put_cfg: InfraConfig = serde_json::from_value(put_val).unwrap();
+    assert_eq!(put_cfg.auth.oidc.as_ref().unwrap().hs256_secret, None);
+
+    let disk_cfg = load_config(&cfg_path).unwrap();
+    assert_eq!(disk_cfg.auth.oidc.as_ref().unwrap().hs256_secret, None);
+}

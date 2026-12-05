@@ -142,7 +142,10 @@ async fn main() -> Result<()> {
         "ae-infra listening"
     );
 
-    axum::serve(listener, router)
-        .await
-        .context("ae-infra HTTP server exited with error")
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .context("ae-infra HTTP server exited with error")
 }

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use metrodeck_infra_protocol::{
     ComputeEnvironment, DriverKind, EnvironmentStatus, ProxmoxDriverConfig,
@@ -8,18 +9,24 @@ use metrodeck_infra_protocol::{
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 
 use crate::{
-    ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
-    validate_and_resolve_https_url, validate_dns_label, validate_https_url_ssrf,
+    ComputeDriver, DriverError, DriverResult, ProvisionRequest, SsrfSafeDnsResolver,
+    tenant_pool_name, validate_and_resolve_https_url, validate_dns_label, validate_https_url_ssrf,
     validate_proxmox_node, validate_proxmox_vm_type, validate_proxmox_vmid,
 };
+
+const PROXMOX_TASK_POLL_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const PROXMOX_TASK_POLL_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const PROXMOX_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Proxmox VE REST API driver supporting template cloning, per-tenant resource pools
 /// (`ae-tenant-<id>`), and VM/LXC lifecycle operations.
 pub struct ProxmoxDriver {
     config: ProxmoxDriverConfig,
     next_vmid: AtomicU64,
+    provision_lock: Mutex<()>,
 }
 
 impl ProxmoxDriver {
@@ -28,11 +35,13 @@ impl ProxmoxDriver {
         Self {
             config,
             next_vmid: AtomicU64::new(start),
+            provision_lock: Mutex::new(()),
         }
     }
 
     fn build_client(&self) -> DriverResult<reqwest::Client> {
         reqwest::Client::builder()
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(true)))
             .danger_accept_invalid_certs(self.config.insecure_tls)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
@@ -299,46 +308,228 @@ impl ProxmoxDriver {
 
         Ok((node, vm_type, explicit_vmid, template_vmid))
     }
-}
 
-#[async_trait]
-impl ComputeDriver for ProxmoxDriver {
-    fn kind(&self) -> DriverKind {
-        DriverKind::Proxmox
+    fn validate_upid(upid: &str) -> DriverResult<&str> {
+        let trimmed = upid.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 256
+            || trimmed.contains(['/', '\\', '\r', '\n', '\0', '?', '#'])
+            || trimmed.contains("..")
+        {
+            return Err(DriverError::Http(format!(
+                "proxmox returned invalid task UPID '{trimmed}'"
+            )));
+        }
+        Ok(trimmed)
     }
 
-    async fn provision(&self, req: &ProvisionRequest) -> DriverResult<ComputeEnvironment> {
-        let now = Utc::now();
-        let (node, vm_type, explicit_vmid, template_vmid) = self.resolve_provision_params(req)?;
-        let base = self.validated_base_url().await?;
-        let client = self.build_client()?;
-        let pool = tenant_pool_name(&self.config.pool_prefix, &req.tenant_id);
+    fn build_task_status_url(base: &str, node: &str, upid: &str) -> DriverResult<reqwest::Url> {
+        let upid = Self::validate_upid(upid)?;
+        let mut url = reqwest::Url::parse(base)
+            .map_err(|e| DriverError::Config(format!("invalid proxmox base URL: {e}")))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| DriverError::Config("proxmox base URL cannot be a base".into()))?;
+            segs.pop_if_empty();
+            segs.extend(["nodes", node, "tasks", upid, "status"]);
+        }
+        Ok(url)
+    }
 
-        let vmid = match explicit_vmid {
-            Some(id) => id,
-            None => self.allocate_next_vmid(&client, &base).await?,
-        };
+    async fn poll_task_until_done(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        node: &str,
+        upid: &str,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+        timeout: Duration,
+    ) -> DriverResult<()> {
+        let status_url = Self::build_task_status_url(base, node, upid)?;
+        let deadline = Instant::now() + timeout;
+        let mut backoff = initial_backoff.max(Duration::from_millis(5));
+        let max_backoff = max_backoff.max(backoff);
 
-        self.ensure_tenant_pool(&client, &base, &pool).await?;
-
-        if let Some(tpl) = template_vmid {
-            let clone_url = format!("{base}/nodes/{node}/{vm_type}/{tpl}/clone");
-            let mut clone_req = client.post(&clone_url).form(&[
-                ("newid", vmid.to_string()),
-                ("name", req.name.clone()),
-                ("pool", pool.clone()),
-                ("full", "1".to_string()),
-            ]);
+        loop {
+            let mut req = client.get(status_url.clone());
             if let Some(auth) = self.auth_header() {
-                clone_req = clone_req.header("Authorization", auth);
+                req = req.header("Authorization", auth);
             }
-            let resp = clone_req
+            let resp = req
                 .send()
                 .await
-                .map_err(|e| DriverError::Http(format!("proxmox clone: {e}")))?;
+                .map_err(|e| DriverError::Http(format!("proxmox task poll '{upid}': {e}")))?;
             if !resp.status().is_success() {
+                let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(DriverError::Http(format!("proxmox clone failed: {body}")));
+                return Err(DriverError::Http(format!(
+                    "proxmox task poll '{upid}' failed (HTTP {status}): {body}"
+                )));
+            }
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| DriverError::Http(format!("proxmox task poll JSON: {e}")))?;
+            let task_status = body
+                .pointer("/data/status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+
+            if task_status.eq_ignore_ascii_case("stopped") {
+                let exitstatus = body
+                    .pointer("/data/exitstatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if exitstatus == "OK" {
+                    return Ok(());
+                }
+                return Err(DriverError::Http(format!(
+                    "proxmox clone task '{upid}' failed with exitstatus '{exitstatus}'"
+                )));
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(DriverError::Http(format!(
+                    "proxmox clone task '{upid}' timed out after {:?}",
+                    timeout
+                )));
+            }
+            let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+            tokio::time::sleep(sleep_for).await;
+            backoff = backoff.saturating_mul(2).min(max_backoff);
+        }
+    }
+
+    async fn cleanup_cloned_vm(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        node: &str,
+        vm_type: &str,
+        vmid: u64,
+    ) {
+        let del_url = format!(
+            "{base}/nodes/{node}/{vm_type}/{vmid}?purge=1&destroy-unreferenced-disks=1"
+        );
+        let mut del_req = client.delete(&del_url);
+        if let Some(auth) = self.auth_header() {
+            del_req = del_req.header("Authorization", auth);
+        }
+        match del_req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                tracing::info!(node, vm_type, vmid, "cleaned up orphaned cloned Proxmox VM");
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                tracing::warn!(
+                    node,
+                    vm_type,
+                    vmid,
+                    status = %status,
+                    body = %body.trim(),
+                    "best-effort cleanup of cloned Proxmox VM returned error"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    node,
+                    vm_type,
+                    vmid,
+                    error = %err,
+                    "best-effort cleanup of cloned Proxmox VM failed"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn provision_against_base(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        req: &ProvisionRequest,
+        poll_initial_backoff: Duration,
+        poll_max_backoff: Duration,
+        poll_timeout: Duration,
+    ) -> DriverResult<ComputeEnvironment> {
+        let now = Utc::now();
+        let (node, vm_type, explicit_vmid, template_vmid) = self.resolve_provision_params(req)?;
+        let pool = tenant_pool_name(&self.config.pool_prefix, &req.tenant_id);
+
+        self.ensure_tenant_pool(client, base, &pool).await?;
+
+        // INFRA-R3-H2: Serialize VMID allocation + clone submission so concurrent provisions
+        // cannot allocate the same /cluster/nextid and collide on Proxmox.
+        let (vmid, clone_upid) = {
+            let _guard = self.provision_lock.lock().await;
+            let vmid = match explicit_vmid {
+                Some(id) => id,
+                None => self.allocate_next_vmid(client, base).await?,
+            };
+
+            let clone_upid = if let Some(tpl) = template_vmid {
+                let clone_url = format!("{base}/nodes/{node}/{vm_type}/{tpl}/clone");
+                let mut clone_req = client.post(&clone_url).form(&[
+                    ("newid", vmid.to_string()),
+                    ("name", req.name.clone()),
+                    ("pool", pool.clone()),
+                    ("full", "1".to_string()),
+                ]);
+                if let Some(auth) = self.auth_header() {
+                    clone_req = clone_req.header("Authorization", auth);
+                }
+                let resp = clone_req
+                    .send()
+                    .await
+                    .map_err(|e| DriverError::Http(format!("proxmox clone: {e}")))?;
+                if !resp.status().is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(DriverError::Http(format!("proxmox clone failed: {body}")));
+                }
+                let body: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| DriverError::Http(format!("proxmox clone JSON: {e}")))?;
+                let upid = body
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                Some(upid)
+            } else {
+                None
+            };
+            (vmid, clone_upid)
+        };
+
+        let cloned = template_vmid.is_some();
+        if let Some(upid_opt) = clone_upid {
+            let poll_res = match upid_opt {
+                Some(ref upid) => {
+                    self.poll_task_until_done(
+                        client,
+                        base,
+                        &node,
+                        upid,
+                        poll_initial_backoff,
+                        poll_max_backoff,
+                        poll_timeout,
+                    )
+                    .await
+                }
+                None => Err(DriverError::Http(
+                    "proxmox clone response missing task UPID in 'data'".into(),
+                )),
+            };
+            if let Err(err) = poll_res {
+                self.cleanup_cloned_vm(client, base, &node, &vm_type, vmid)
+                    .await;
+                return Err(err);
             }
         }
 
@@ -347,13 +538,20 @@ impl ComputeDriver for ProxmoxDriver {
         if let Some(auth) = self.auth_header() {
             start_req = start_req.header("Authorization", auth);
         }
-        let resp = start_req
-            .send()
-            .await
-            .map_err(|e| DriverError::Http(format!("proxmox start: {e}")))?;
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(DriverError::Http(format!("proxmox start failed: {body}")));
+        let start_res: DriverResult<()> = match start_req.send().await {
+            Ok(resp) if resp.status().is_success() => Ok(()),
+            Ok(resp) => {
+                let body = resp.text().await.unwrap_or_default();
+                Err(DriverError::Http(format!("proxmox start failed: {body}")))
+            }
+            Err(e) => Err(DriverError::Http(format!("proxmox start: {e}"))),
+        };
+        if let Err(err) = start_res {
+            if cloned {
+                self.cleanup_cloned_vm(client, base, &node, &vm_type, vmid)
+                    .await;
+            }
+            return Err(err);
         }
 
         let mut metadata = BTreeMap::new();
@@ -378,6 +576,27 @@ impl ComputeDriver for ProxmoxDriver {
             created_at: now,
             updated_at: now,
         })
+    }
+}
+
+#[async_trait]
+impl ComputeDriver for ProxmoxDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::Proxmox
+    }
+
+    async fn provision(&self, req: &ProvisionRequest) -> DriverResult<ComputeEnvironment> {
+        let base = self.validated_base_url().await?;
+        let client = self.build_client()?;
+        self.provision_against_base(
+            &client,
+            &base,
+            req,
+            PROXMOX_TASK_POLL_INITIAL_BACKOFF,
+            PROXMOX_TASK_POLL_MAX_BACKOFF,
+            PROXMOX_TASK_POLL_TIMEOUT,
+        )
+        .await
     }
 
     async fn start(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
@@ -656,5 +875,240 @@ mod tests {
             is_admin: false,
         };
         assert!(drv.resolve_provision_params(&bad_name).is_err());
+    }
+
+    async fn spawn_mock_pve<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let target = parts.next().unwrap_or("/").to_string();
+                    let (code, body) = h(method, target);
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}/api2/json", addr.port()), handle)
+    }
+
+    #[tokio::test]
+    async fn proxmox_serializes_clone_polls_task_before_start_and_cleans_up_on_failure() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Happy path + concurrent serialization: poll returns "running" twice then "stopped/OK"
+        //    and /status/start is only called AFTER task status reports "stopped".
+        let next_id = Arc::new(AtomicU64::new(3100));
+        let poll_counts = Arc::new(StdMutex::new(std::collections::HashMap::<String, usize>::new()));
+        let events = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let next_id_c = next_id.clone();
+        let poll_counts_c = poll_counts.clone();
+        let events_c = events.clone();
+
+        let (base, server_handle) = spawn_mock_pve(move |method, target| {
+            events_c.lock().unwrap().push(format!("{method} {target}"));
+            if method == "POST" && target == "/api2/json/pools" {
+                return (200, r#"{"data":null}"#.into());
+            }
+            if method == "GET" && target == "/api2/json/cluster/nextid" {
+                // Only advance nextid when clone commits; return current value here
+                let cur = next_id_c.load(Ordering::SeqCst);
+                return (200, format!(r#"{{"data":"{cur}"}}"#));
+            }
+            if method == "POST" && target.ends_with("/clone") {
+                let claimed = next_id_c.fetch_add(1, Ordering::SeqCst);
+                let upid = format!("UPID:pve1:0001:0002:0003:qmclone:{claimed}:root@pam:");
+                return (200, format!(r#"{{"data":"{upid}"}}"#));
+            }
+            if method == "GET" && target.contains("/tasks/") && target.ends_with("/status") {
+                let mut counts = poll_counts_c.lock().unwrap();
+                let c = counts.entry(target.clone()).or_insert(0);
+                *c += 1;
+                if *c < 2 {
+                    return (200, r#"{"data":{"status":"running"}}"#.into());
+                }
+                return (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into());
+            }
+            if method == "POST" && target.ends_with("/status/start") {
+                return (200, r#"{"data":"UPID:start"}"#.into());
+            }
+            (404, r#"{"data":null}"#.into())
+        })
+        .await;
+
+        let drv = Arc::new(sample_driver());
+        let plain_client = reqwest::Client::new();
+        let req1 = ProvisionRequest {
+            env_id: "env-a".into(),
+            tenant_id: "alice".into(),
+            name: "vm-a".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: None,
+            config: json!({}),
+            is_admin: false,
+        };
+        let req2 = ProvisionRequest {
+            env_id: "env-b".into(),
+            tenant_id: "alice".into(),
+            name: "vm-b".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: None,
+            config: json!({}),
+            is_admin: false,
+        };
+
+        let (res1, res2) = tokio::join!(
+            drv.provision_against_base(
+                &plain_client,
+                &base,
+                &req1,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            ),
+            drv.provision_against_base(
+                &plain_client,
+                &base,
+                &req2,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            )
+        );
+        let env1 = res1.unwrap();
+        let env2 = res2.unwrap();
+        // Serialized allocation guarantees two distinct VMIDs (3100 and 3101)
+        let vmid1 = env1.metadata["vmid"].as_u64().unwrap();
+        let vmid2 = env2.metadata["vmid"].as_u64().unwrap();
+        assert_ne!(vmid1, vmid2);
+        assert!(matches!((vmid1, vmid2), (3100, 3101) | (3101, 3100)));
+
+        // Verify polling happened before /status/start for each VM
+        let log = events.lock().unwrap().clone();
+        for vmid in [3100u64, 3101u64] {
+            let poll_idx = log
+                .iter()
+                .rposition(|e| e.contains(&format!("qmclone%3A{vmid}")) || e.contains(&format!("qmclone:{vmid}")))
+                .expect("expected task poll log");
+            let start_idx = log
+                .iter()
+                .position(|e| e == &format!("POST /api2/json/nodes/pve1/qemu/{vmid}/status/start"))
+                .expect("expected start log");
+            assert!(poll_idx < start_idx, "poll must finish before start");
+        }
+        server_handle.abort();
+
+        // 2. Clone task error -> triggers DELETE ?purge=1&destroy-unreferenced-disks=1 and skips start
+        let deleted_on_poll_err = Arc::new(AtomicUsize::new(0));
+        let started_on_poll_err = Arc::new(AtomicUsize::new(0));
+        let del_c = deleted_on_poll_err.clone();
+        let st_c = started_on_poll_err.clone();
+        let (base2, h2) = spawn_mock_pve(move |method, target| {
+            if method == "POST" && target == "/api2/json/pools" {
+                return (200, r#"{"data":null}"#.into());
+            }
+            if method == "GET" && target == "/api2/json/cluster/nextid" {
+                return (200, r#"{"data":"3200"}"#.into());
+            }
+            if method == "POST" && target.ends_with("/clone") {
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmclone:3200:root@pam:"}"#.into());
+            }
+            if method == "GET" && target.contains("/tasks/") {
+                return (200, r#"{"data":{"status":"stopped","exitstatus":"disk full"}}"#.into());
+            }
+            if method == "POST" && target.ends_with("/status/start") {
+                st_c.fetch_add(1, Ordering::SeqCst);
+                return (200, r#"{"data":"ok"}"#.into());
+            }
+            if method == "DELETE"
+                && target == "/api2/json/nodes/pve1/qemu/3200?purge=1&destroy-unreferenced-disks=1"
+            {
+                del_c.fetch_add(1, Ordering::SeqCst);
+                return (200, r#"{"data":"UPID:del"}"#.into());
+            }
+            (404, r#"{"data":null}"#.into())
+        })
+        .await;
+
+        let err = drv
+            .provision_against_base(
+                &plain_client,
+                &base2,
+                &req1,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disk full"));
+        assert_eq!(started_on_poll_err.load(Ordering::SeqCst), 0);
+        assert_eq!(deleted_on_poll_err.load(Ordering::SeqCst), 1);
+        h2.abort();
+
+        // 3. /status/start fails after successful clone -> triggers DELETE ?purge=1&destroy-unreferenced-disks=1
+        let deleted_on_start_err = Arc::new(AtomicUsize::new(0));
+        let del_s = deleted_on_start_err.clone();
+        let (base3, h3) = spawn_mock_pve(move |method, target| {
+            if method == "POST" && target == "/api2/json/pools" {
+                return (200, r#"{"data":null}"#.into());
+            }
+            if method == "GET" && target == "/api2/json/cluster/nextid" {
+                return (200, r#"{"data":"3300"}"#.into());
+            }
+            if method == "POST" && target.ends_with("/clone") {
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmclone:3300:root@pam:"}"#.into());
+            }
+            if method == "GET" && target.contains("/tasks/") {
+                return (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into());
+            }
+            if method == "POST" && target.ends_with("/status/start") {
+                return (500, r#"{"data":"start error"}"#.into());
+            }
+            if method == "DELETE"
+                && target == "/api2/json/nodes/pve1/qemu/3300?purge=1&destroy-unreferenced-disks=1"
+            {
+                del_s.fetch_add(1, Ordering::SeqCst);
+                return (200, r#"{"data":"UPID:del"}"#.into());
+            }
+            (404, r#"{"data":null}"#.into())
+        })
+        .await;
+
+        let err = drv
+            .provision_against_base(
+                &plain_client,
+                &base3,
+                &req1,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("start failed"));
+        assert_eq!(deleted_on_start_err.load(Ordering::SeqCst), 1);
+        h3.abort();
     }
 }
