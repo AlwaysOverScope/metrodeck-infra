@@ -52,9 +52,14 @@ impl LocalDriver {
                     '-'
                 }
             })
-            .take(24)
+            .take(48)
             .collect();
-        format!("ae-{safe}")
+        let digest = ring::digest::digest(&ring::digest::SHA256, env_id.as_bytes());
+        let mut hash8 = String::with_capacity(8);
+        for b in &digest.as_ref()[..4] {
+            hash8.push_str(&format!("{b:02x}"));
+        }
+        format!("ae-{safe}-{hash8}")
     }
 }
 
@@ -280,5 +285,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_env.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+    }
+
+    #[test]
+    fn tmux_session_name_preserves_uuidv7_entropy_without_collisions() {
+        // Two UUIDv7 env_ids created within the exact same millisecond share the first 24 chars
+        let a = LocalDriver::tmux_session_name("env-01960a1b-2c3d-7e4f-8a9b-0c1d2e3f4a5b");
+        let b = LocalDriver::tmux_session_name("env-01960a1b-2c3d-7e4f-9f0e-1a2b3c4d5e6f");
+        assert_ne!(a, b);
+        assert!(a.contains("0c1d2e3f4a5b"));
+        assert!(b.contains("1a2b3c4d5e6f"));
+
+        // Punctuation-distinct IDs also remain distinct
+        let c = LocalDriver::tmux_session_name("env.same.prefix");
+        let d = LocalDriver::tmux_session_name("env:same:prefix");
+        assert_ne!(c, d);
     }
 }

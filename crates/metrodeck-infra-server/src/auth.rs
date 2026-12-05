@@ -1,9 +1,11 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metrodeck_infra_drivers::validate_and_resolve_https_url;
+use metrodeck_infra_drivers::{SsrfSafeDnsResolver, validate_and_resolve_https_url};
 use metrodeck_infra_protocol::{InfraAuthConfig, InfraAuthMode, InfraOidcConfig, TenantContext};
-use axum::extract::FromRequestParts;
+use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -29,6 +31,7 @@ const OAUTH_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_OAUTH_CACHE_ENTRIES: usize = 512;
 const GITHUB_PROBE_WINDOW: Duration = Duration::from_secs(60);
 const GITHUB_PROBE_MAX_PER_WINDOW: usize = 30;
+const MAX_GITHUB_PROBE_IPS: usize = 1024;
 
 #[derive(Debug)]
 pub struct AuthError {
@@ -129,6 +132,7 @@ struct CachedJwks {
 #[derive(Clone)]
 struct CachedOAuthIdentity {
     fetched_at: Instant,
+    expires_at_unix: i64,
     sub: String,
     verified_email: Option<String>,
 }
@@ -161,12 +165,13 @@ pub struct OidcVerifier {
     http: reqwest::Client,
     jwks_cache: RwLock<HashMap<String, CachedJwks>>,
     oauth_cache: RwLock<HashMap<String, CachedOAuthEntry>>,
-    github_probe_timestamps: Mutex<VecDeque<Instant>>,
+    github_probe_by_ip: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
 impl OidcVerifier {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(true)))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
@@ -175,7 +180,7 @@ impl OidcVerifier {
             http,
             jwks_cache: RwLock::new(HashMap::new()),
             oauth_cache: RwLock::new(HashMap::new()),
-            github_probe_timestamps: Mutex::new(VecDeque::new()),
+            github_probe_by_ip: Mutex::new(HashMap::new()),
         }
     }
 
@@ -219,22 +224,50 @@ impl OidcVerifier {
         cache.insert(key, entry);
     }
 
-    async fn acquire_github_probe_slot(&self) -> Result<(), AuthError> {
-        let mut guard = self.github_probe_timestamps.lock().await;
+    async fn acquire_github_probe_slot(&self, client_ip: &str) -> Result<(), AuthError> {
+        let mut guard = self.github_probe_by_ip.lock().await;
         let now = Instant::now();
-        while let Some(&front) = guard.front() {
+
+        if guard.len() >= MAX_GITHUB_PROBE_IPS && !guard.contains_key(client_ip) {
+            // First prune stale timestamps across all IPs and drop empty buckets.
+            guard.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) >= GITHUB_PROBE_WINDOW {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+            // If still at capacity, evict the least-recently-active IP bucket.
+            while guard.len() >= MAX_GITHUB_PROBE_IPS {
+                if let Some(oldest_ip) = guard
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_ip);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let queue = guard.entry(client_ip.to_string()).or_default();
+        while let Some(&front) = queue.front() {
             if now.duration_since(front) >= GITHUB_PROBE_WINDOW {
-                guard.pop_front();
+                queue.pop_front();
             } else {
                 break;
             }
         }
-        if guard.len() >= GITHUB_PROBE_MAX_PER_WINDOW {
+        if queue.len() >= GITHUB_PROBE_MAX_PER_WINDOW {
             return Err(AuthError::too_many_requests(
                 "GitHub OAuth verification rate limit exceeded; retry shortly",
             ));
         }
-        guard.push_back(now);
+        queue.push_back(now);
         Ok(())
     }
 
@@ -316,6 +349,16 @@ impl OidcVerifier {
         token: &str,
         oidc: &InfraOidcConfig,
     ) -> Result<TenantContext, AuthError> {
+        self.verify_bearer_with_client_ip(token, oidc, "unknown")
+            .await
+    }
+
+    pub async fn verify_bearer_with_client_ip(
+        &self,
+        token: &str,
+        oidc: &InfraOidcConfig,
+        client_ip: &str,
+    ) -> Result<TenantContext, AuthError> {
         if token.split('.').count() == 3 {
             return self.verify_jwt(token, oidc).await;
         }
@@ -325,7 +368,7 @@ impl OidcVerifier {
                 .iter()
                 .any(|p| p.enabled && p.provider.eq_ignore_ascii_case("github"));
         if github_enabled {
-            return self.verify_github_oauth(token, oidc).await;
+            return self.verify_github_oauth(token, oidc, client_ip).await;
         }
         Err(AuthError::unauthorized(
             "malformed JWT (and GitHub OAuth is not enabled on this Infra)",
@@ -336,7 +379,15 @@ impl OidcVerifier {
         &self,
         token: &str,
         oidc: &InfraOidcConfig,
+        client_ip: &str,
     ) -> Result<TenantContext, AuthError> {
+        // INFRA-R3-M1: Validate GitHub token format BEFORE consuming rate-limit slots or hitting api.github.com.
+        if !is_valid_github_token_format(token) {
+            return Err(AuthError::unauthorized(
+                "invalid GitHub OAuth token format (expected gho_/ghu_/ghp_/github_pat_ prefix)",
+            ));
+        }
+
         let oauth_app = resolve_github_oauth_app(oidc);
         if oauth_app.is_none() && !oidc.allow_unverified_github_pat {
             return Err(AuthError::unauthorized(
@@ -363,7 +414,7 @@ impl OidcVerifier {
                 return Err(AuthError::unauthorized(reason));
             }
             None => {
-                self.acquire_github_probe_slot().await?;
+                self.acquire_github_probe_slot(client_ip).await?;
 
                 let id_num: u64 = if let Some((client_id, client_secret)) = oauth_app {
                     validate_github_client_id(&client_id)?;
@@ -478,8 +529,13 @@ impl OidcVerifier {
                     }
                 }
 
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
                 let created = CachedOAuthIdentity {
                     fetched_at: Instant::now(),
+                    expires_at_unix: now_unix.saturating_add(OAUTH_CACHE_TTL.as_secs() as i64),
                     sub: format!("github:{id_num}"),
                     verified_email,
                 };
@@ -501,7 +557,7 @@ impl OidcVerifier {
             Vec::new(),
             false,
             Some("github"),
-            None,
+            Some(ident.expires_at_unix),
         )
     }
 
@@ -820,6 +876,43 @@ fn select_trusted_issuer(
     )))
 }
 
+/// Validate GitHub OAuth / PAT token format before consuming rate-limit slots or querying api.github.com.
+/// Accepts `gho_`, `ghu_`, `ghp_`, and `github_pat_` prefixes with ASCII alphanumeric/`_` bodies of reasonable length.
+pub fn is_valid_github_token_format(token: &str) -> bool {
+    let body = if let Some(rest) = token.strip_prefix("github_pat_") {
+        rest
+    } else if let Some(rest) = token
+        .strip_prefix("gho_")
+        .or_else(|| token.strip_prefix("ghu_"))
+        .or_else(|| token.strip_prefix("ghp_"))
+    {
+        rest
+    } else {
+        return false;
+    };
+    (16..=244).contains(&body.len())
+        && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn email_matches_issuer_scoped_list(
+    list: &[String],
+    verified_email: Option<&str>,
+    is_primary_issuer: bool,
+    issuer_scope: Option<&str>,
+) -> bool {
+    let Some(em) = verified_email else {
+        return false;
+    };
+    if is_primary_issuer {
+        list.iter().any(|entry| entry.eq_ignore_ascii_case(em))
+    } else if let Some(scope) = issuer_scope {
+        let scoped = format!("{scope}:{em}");
+        list.iter().any(|entry| entry.eq_ignore_ascii_case(&scoped))
+    } else {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn authorize_identity(
     oidc: &InfraOidcConfig,
@@ -859,11 +952,14 @@ fn authorize_identity(
         .admin_subjects
         .iter()
         .any(|s| all_subs.iter().any(|cand| cand == s));
-    let admin_email_match = verified_email.is_some_and(|em| {
-        oidc.admin_emails
-            .iter()
-            .any(|ae| ae.eq_ignore_ascii_case(em))
-    });
+    // INFRA-R3-M2: Scope admin_emails and allowed_emails to the primary issuer unless explicitly
+    // prefixed with `<issuer_scope>:<email>` for secondary trusted_providers / GitHub OAuth.
+    let admin_email_match = email_matches_issuer_scoped_list(
+        &oidc.admin_emails,
+        verified_email,
+        is_primary_issuer,
+        issuer_scope,
+    );
     // Issuer-bound admin_groups: unscoped group names only match the primary issuer;
     // secondary issuers must match an explicitly issuer-scoped `<scope>:<group>` entry.
     let admin_group_match = if is_primary_issuer {
@@ -884,11 +980,12 @@ fn authorize_identity(
         .allowed_subjects
         .iter()
         .any(|s| all_subs.iter().any(|cand| cand == s));
-    let member_email_match = verified_email.is_some_and(|em| {
-        oidc.allowed_emails
-            .iter()
-            .any(|ae| ae.eq_ignore_ascii_case(em))
-    });
+    let member_email_match = email_matches_issuer_scoped_list(
+        &oidc.allowed_emails,
+        verified_email,
+        is_primary_issuer,
+        issuer_scope,
+    );
     let is_member_match = member_sub_match || member_email_match;
 
     if !is_explicit_admin && !is_member_match {
@@ -899,14 +996,9 @@ fn authorize_identity(
         }
     }
 
-    // Strict RBAC when explicit admins are configured; backward-compatible single-owner admin when only allowed_* is set.
-    let is_admin = if has_explicit_admins {
-        is_explicit_admin
-    } else if has_member_allowlist {
-        is_member_match
-    } else {
-        false
-    };
+    // INFRA-R3-M2: Never auto-promote allowed_subjects / allowed_emails members to admin
+    // when admin_* lists are empty; admin privileges require an explicit admin_* match.
+    let is_admin = is_explicit_admin;
 
     Ok(TenantContext {
         tenant_id: primary_sub.to_string(),
@@ -1074,7 +1166,15 @@ pub async fn authenticate_request(
             })?;
             let token = extract_bearer_token(parts)
                 .ok_or_else(|| AuthError::unauthorized("missing Authorization: Bearer token"))?;
-            state.oidc_verifier.verify_bearer(token, oidc).await
+            let client_ip = parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0.ip().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            state
+                .oidc_verifier
+                .verify_bearer_with_client_ip(token, oidc, &client_ip)
+                .await
         }
     }
 }
@@ -1685,5 +1785,201 @@ mod tests {
                 .status,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn github_token_format_and_per_ip_rate_limiter_isolate_clients_and_bound_map() {
+        assert!(is_valid_github_token_format("gho_1234567890abcdef123456"));
+        assert!(is_valid_github_token_format("ghu_abcdef1234567890ABCD"));
+        assert!(is_valid_github_token_format("ghp_abcdef1234567890ABCD"));
+        assert!(is_valid_github_token_format(
+            "github_pat_11AAAAAA0_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ));
+        for bad in [
+            "",
+            "not-a-github-token",
+            "gho_short",
+            "gho_invalid!chars_1234567890",
+            "gho_has spaces 1234567890123456",
+            "ghs_1234567890abcdef123456",
+        ] {
+            assert!(
+                !is_valid_github_token_format(bad),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        let verifier = OidcVerifier::new();
+        let oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "cid".into(),
+            allow_github_oauth: true,
+            allow_unverified_github_pat: true,
+            ..Default::default()
+        };
+
+        // Invalid token format must be rejected BEFORE consuming any rate-limit slot
+        for _ in 0..(GITHUB_PROBE_MAX_PER_WINDOW + 10) {
+            let err = verifier
+                .verify_bearer_with_client_ip("junk_not_a_token", &oidc, "198.51.100.10")
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        }
+        assert!(
+            verifier.github_probe_by_ip.lock().await.is_empty(),
+            "malformed tokens must not consume GitHub probe rate-limit slots"
+        );
+
+        // Exhaust IP A's quota; IP A gets 429, while IP B is completely unaffected!
+        for _ in 0..GITHUB_PROBE_MAX_PER_WINDOW {
+            verifier
+                .acquire_github_probe_slot("198.51.100.1")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            verifier
+                .acquire_github_probe_slot("198.51.100.1")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(verifier.acquire_github_probe_slot("198.51.100.2").await.is_ok());
+
+        // Map stays strictly bounded <= MAX_GITHUB_PROBE_IPS
+        for i in 0..(MAX_GITHUB_PROBE_IPS + 50) {
+            verifier
+                .acquire_github_probe_slot(&format!("203.0.113.{}", i))
+                .await
+                .unwrap();
+        }
+        assert!(verifier.github_probe_by_ip.lock().await.len() <= MAX_GITHUB_PROBE_IPS);
+    }
+
+    #[tokio::test]
+    async fn emails_are_issuer_scoped_and_allowed_members_never_auto_promote_to_admin() {
+        let secret = "test-m2-secret-32-bytes-long!!!!";
+        let partner_iss = "https://auth.partner.local";
+        let partner_scope = canonical_issuer_scope("partner", partner_iss);
+        let verifier = OidcVerifier::new();
+        let future_exp = now_secs() + 3600;
+
+        // 1. When admin_* lists are empty, allowed_subjects / allowed_emails NEVER auto-promote to admin
+        let members_only_oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "cid".into(),
+            allowed_subjects: vec!["member-sub".into()],
+            allowed_emails: vec!["member@example.com".into()],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        };
+        let member_jwt = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "member-sub".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("cid")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: Some("member@example.com".into()),
+                email_verified: Some(true),
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        let ctx = verifier
+            .verify_bearer(&member_jwt, &members_only_oidc)
+            .await
+            .unwrap();
+        assert!(
+            !ctx.is_admin,
+            "allowed_subjects/allowed_emails must NEVER auto-promote to is_admin=true"
+        );
+
+        // 2. Unscoped admin_emails/allowed_emails apply ONLY to primary issuer, never secondary IdPs or GitHub
+        let scoped_oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "cid".into(),
+            admin_emails: vec![
+                "owner@example.com".into(),
+                format!("{partner_scope}:scoped-admin@example.com"),
+            ],
+            allowed_emails: vec![
+                "user@example.com".into(),
+                "github:gh-member@example.com".into(),
+            ],
+            ..Default::default()
+        };
+
+        // Secondary IdP presenting unscoped owner@example.com must be rejected (403), NOT admin!
+        let err = authorize_identity(
+            &scoped_oidc,
+            &format!("{partner_scope}:sub-1"),
+            &[format!("{partner_scope}:sub-1")],
+            Some("owner@example.com".into()),
+            true,
+            vec![],
+            false,
+            Some(&partner_scope),
+            Some(future_exp),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // Secondary IdP presenting unscoped allowed_emails user@example.com must also be rejected
+        let err = authorize_identity(
+            &scoped_oidc,
+            &format!("{partner_scope}:sub-2"),
+            &[format!("{partner_scope}:sub-2")],
+            Some("user@example.com".into()),
+            true,
+            vec![],
+            false,
+            Some(&partner_scope),
+            Some(future_exp),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // Secondary IdP presenting explicitly issuer-scoped `<scope>:<email>` DOES match admin_emails
+        let sec_admin = authorize_identity(
+            &scoped_oidc,
+            &format!("{partner_scope}:sub-3"),
+            &[format!("{partner_scope}:sub-3")],
+            Some("scoped-admin@example.com".into()),
+            true,
+            vec![],
+            false,
+            Some(&partner_scope),
+            Some(future_exp),
+        )
+        .unwrap();
+        assert!(sec_admin.is_admin);
+
+        // GitHub OAuth with scoped `github:gh-member@example.com` matches allowed_emails as non-admin
+        // and carries bounded exp matching OAUTH_CACHE_TTL
+        let token = "gho_cached_valid_github_token_123456";
+        let mut gh_oidc = scoped_oidc.clone();
+        gh_oidc.allow_github_oauth = true;
+        gh_oidc.allow_unverified_github_pat = true;
+        let expected_exp = now_secs() + OAUTH_CACHE_TTL.as_secs() as i64;
+        let tok_hash = hash_token_hex(&format!("pat:{token}"));
+        verifier
+            .insert_oauth_bounded(
+                tok_hash,
+                CachedOAuthEntry::Valid(CachedOAuthIdentity {
+                    fetched_at: Instant::now(),
+                    expires_at_unix: expected_exp,
+                    sub: "github:4242".into(),
+                    verified_email: Some("gh-member@example.com".into()),
+                }),
+            )
+            .await;
+        let gh_ctx = verifier.verify_bearer(token, &gh_oidc).await.unwrap();
+        assert!(!gh_ctx.is_admin);
+        assert_eq!(gh_ctx.tenant_id, "github:4242");
+        assert_eq!(gh_ctx.exp, Some(expected_exp));
     }
 }

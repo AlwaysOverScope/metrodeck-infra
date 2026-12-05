@@ -3,9 +3,12 @@ use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use metrodeck_infra_protocol::{GpuTelemetry, HealthState, LoadAvg};
 use tokio::process::Command;
+
+const SUBPROCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Parsed aggregate CPU ticks from the `cpu ` line of `/proc/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,22 +302,27 @@ pub fn parse_nvidia_smi_csv(raw: &str) -> Vec<GpuTelemetry> {
     gpus
 }
 
-/// Probe NVIDIA GPUs via `nvidia-smi` with graceful fallback when absent.
+/// Probe NVIDIA GPUs via `nvidia-smi` with graceful fallback and explicit timeout when absent or hung.
 pub async fn probe_nvidia_gpus() -> Vec<GpuTelemetry> {
-    let output = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .await;
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+        "--format=csv,noheader,nounits",
+    ])
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(SUBPROCESS_PROBE_TIMEOUT, cmd.output()).await;
 
     match output {
-        Ok(out) if out.status.success() => {
+        Ok(Ok(out)) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             parse_nvidia_smi_csv(&stdout)
         }
-        _ => Vec::new(),
+        Ok(Ok(_)) | Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            tracing::warn!("nvidia-smi telemetry probe timed out after {:?}", SUBPROCESS_PROBE_TIMEOUT);
+            Vec::new()
+        }
     }
 }
 
