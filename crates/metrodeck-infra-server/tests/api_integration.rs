@@ -2,9 +2,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use metrodeck_infra_drivers::tenant_pool_name;
 use metrodeck_infra_protocol::{
-    ComputeEnvironment, DockerDriverConfig, HostTelemetrySnapshot, InfraAuthConfig, InfraAuthMode,
-    InfraConfig, InfraInfo, InfraKind, InfraOidcConfig, InfraSession, LocalDriverConfig,
-    MonitoringConfig, PowerActionResult, UpdateResponse,
+    CloudVmDriverConfig, ComputeEnvironment, DigitalOceanDriverConfig, DockerDriverConfig,
+    HostTelemetrySnapshot, InfraAuthConfig, InfraAuthMode, InfraConfig, InfraInfo, InfraKind,
+    InfraOidcConfig, InfraSession, LocalDriverConfig, MonitoringConfig, PowerActionResult,
+    ProxmoxDriverConfig, UpdateResponse,
 };
 use metrodeck_infra_server::auth::{JwtClaims, sign_hs256_jwt};
 use metrodeck_infra_server::config::load_config;
@@ -497,16 +498,16 @@ async fn cors_restricts_origins_and_default_bind_is_loopback() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = InfraConfig::default();
     cfg.public_url = Some("https://infra.example.org/api".into());
-    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    cfg.allowed_cors_origins = vec!["https://my-console.tail9999.ts.net".into()];
+    let state = InfraAppState::new(cfg.clone(), dir.path().join("config.toml"));
     let app = build_router(state);
 
     for allowed in [
         "tauri://localhost",
+        "http://tauri.localhost",
         "https://tauri.localhost",
-        "http://localhost:5173",
-        "http://127.0.0.1:8430",
-        "https://homelab.tail9999.ts.net",
         "https://infra.example.org",
+        "https://my-console.tail9999.ts.net",
     ] {
         let req = Request::builder()
             .method(Method::GET)
@@ -525,19 +526,53 @@ async fn cors_restricts_origins_and_default_bind_is_loopback() {
         );
     }
 
-    // Disallowed origin gets no Access-Control-Allow-Origin
-    let evil_req = Request::builder()
+    // Wildcard localhost:* / 127.0.0.1:* / *.ts.net and arbitrary origins MUST be rejected by default
+    for disallowed in [
+        "http://localhost:5173",
+        "http://127.0.0.1:8430",
+        "https://other-host.tail9999.ts.net",
+        "https://evil.example.com",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(header::ORIGIN, disallowed)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "expected origin {disallowed} to be rejected by default"
+        );
+    }
+
+    // Clearing public_url immediately revokes CORS for the previous public_url (no stale fallback)
+    let mut cleared_cfg = cfg.clone();
+    cleared_cfg.public_url = None;
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        None,
+        Some(serde_json::to_value(&cleared_cfg).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let stale_req = Request::builder()
         .method(Method::GET)
         .uri("/health")
-        .header(header::ORIGIN, "https://evil.example.com")
+        .header(header::ORIGIN, "https://infra.example.org")
         .body(Body::empty())
         .unwrap();
-    let evil_resp = app.clone().oneshot(evil_req).await.unwrap();
+    let stale_resp = app.clone().oneshot(stale_req).await.unwrap();
     assert!(
-        evil_resp
+        stale_resp
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none()
+            .is_none(),
+        "clearing public_url must not fall back to stale initial_public_url"
     );
 
     // Non-browser caller without Origin passes normally
@@ -548,6 +583,59 @@ async fn cors_restricts_origins_and_default_bind_is_loopback() {
         .unwrap();
     let no_origin_resp = app.clone().oneshot(no_origin_req).await.unwrap();
     assert_eq!(no_origin_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn disabled_mode_blocks_cross_origin_and_cross_site_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = InfraConfig::default(); // auth.mode = Disabled, bind = 127.0.0.1:8430
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    let app = build_router(state);
+
+    // Mutating requests from disallowed browser Origin are blocked with 403
+    for evil_origin in [
+        "https://evil.example",
+        "http://localhost:5173",
+        "https://attacker.tail1234.ts.net",
+        "null",
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/infra/v1/environments")
+            .header(header::ORIGIN, evil_origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "name": "driveby" }).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected Origin '{evil_origin}' mutation to be rejected in Disabled mode"
+        );
+    }
+
+    // Sec-Fetch-Site: cross-site without an explicitly allowed Origin is blocked with 403
+    let csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri("/infra/v1/environments")
+        .header("sec-fetch-site", "cross-site")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "name": "csrf-driveby" }).to_string()))
+        .unwrap();
+    let csrf_resp = app.clone().oneshot(csrf_req).await.unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    // Explicitly allowed Tauri Origin succeeds
+    let tauri_req = Request::builder()
+        .method(Method::POST)
+        .uri("/infra/v1/environments")
+        .header(header::ORIGIN, "tauri://localhost")
+        .header("sec-fetch-site", "cross-site")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "name": "tauri-ok" }).to_string()))
+        .unwrap();
+    let tauri_resp = app.clone().oneshot(tauri_req).await.unwrap();
+    assert_eq!(tauri_resp.status(), StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -657,7 +745,7 @@ async fn config_redacts_preserves_secrets_and_validates_dangerous_fields() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // Reject unsafe *_env prefix (host secret exfiltration)
+    // Reject unsafe *_env prefix (host secret exfiltration & cross-field prefix confusion)
     let mut bad_env = got.clone();
     bad_env.auth.pairing_token_env = Some("AWS_SECRET_ACCESS_KEY".into());
     let (st, _) = send_json(
@@ -666,6 +754,92 @@ async fn config_redacts_preserves_secrets_and_validates_dangerous_fields() {
         "/infra/v1/config",
         Some("real-pairing-secret"),
         Some(serde_json::to_value(&bad_env).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Cross-field prefix mismatch: pairing_token_env only allows AE_INFRA_, not PVE_
+    let mut cross_env = got.clone();
+    cross_env.auth.pairing_token_env = Some("PVE_API_TOKEN_SECRET".into());
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&cross_env).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Reject SSRF in proxmox.api_url, digitalocean.api_url, cloud_vm webhooks, public_url, wol_broadcast, docker.network_prefix
+    let mut bad_pve = got.clone();
+    bad_pve.provisioner.proxmox = Some(ProxmoxDriverConfig {
+        api_url: "https://169.254.169.254/api2/json".into(),
+        ..Default::default()
+    });
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_pve).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let mut bad_do = got.clone();
+    bad_do.provisioner.digitalocean = Some(DigitalOceanDriverConfig {
+        api_url: "https://attacker.example/v2".into(),
+        ..Default::default()
+    });
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_do).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let mut bad_cloud = got.clone();
+    bad_cloud.provisioner.cloud_vm = Some(CloudVmDriverConfig {
+        provision_webhook: Some("https://[::ffff:169.254.169.254]/hook".into()),
+        ..Default::default()
+    });
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_cloud).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let mut bad_wol = got.clone();
+    bad_wol.power_policy.wol_broadcast = Some("8.8.8.8:9".into());
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_wol).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let mut bad_net_prefix = got.clone();
+    bad_net_prefix.provisioner.docker = Some(DockerDriverConfig {
+        network_prefix: "--evil".into(),
+        ..Default::default()
+    });
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("real-pairing-secret"),
+        Some(serde_json::to_value(&bad_net_prefix).unwrap()),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -761,4 +935,228 @@ async fn per_tenant_environment_quota_enforced_for_non_admins() {
     )
     .await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn put_config_rejects_disabled_mode_when_live_bound_addr_is_non_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = InfraConfig::default();
+    cfg.bind = "0.0.0.0:8430".into();
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::PairingToken,
+        pairing_token: Some("live-bind-secret".into()),
+        pairing_token_env: None,
+        oidc: None,
+    };
+    let state = InfraAppState::new(cfg.clone(), dir.path().join("config.toml"))
+        .with_bound_addr("0.0.0.0:8430".parse().unwrap());
+    let app = build_router(state);
+
+    // Even if new_cfg.bind is changed to 127.0.0.1:8430, the live socket is still 0.0.0.0:8430,
+    // so switching to auth.mode = disabled MUST be rejected!
+    let mut attempt = cfg.clone();
+    attempt.bind = "127.0.0.1:8430".into();
+    attempt.auth.mode = InfraAuthMode::Disabled;
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("live-bind-secret"),
+        Some(serde_json::to_value(&attempt).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn concurrent_env_provisioning_and_session_quotas_enforce_hard_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "race-quota-test-secret-32-bytes";
+    let issuer = "https://auth.race.local";
+
+    let mut cfg = InfraConfig::default();
+    cfg.provisioner.max_envs_per_tenant = 2;
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::Oidc,
+        pairing_token: None,
+        pairing_token_env: None,
+        oidc: Some(InfraOidcConfig {
+            issuer_url: issuer.into(),
+            client_id: "race-client".into(),
+            admin_subjects: vec!["admin-1".into()],
+            allowed_subjects: vec!["tenant-race".into()],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        }),
+    };
+
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    let app = build_router(state);
+    let tok = sign_hs256_jwt(
+        &JwtClaims {
+            sub: "tenant-race".into(),
+            iss: Some(issuer.into()),
+            aud: Some(json!("race-client")),
+            exp: Some(future_exp()),
+            nbf: None,
+            email: None,
+            email_verified: None,
+            groups: vec![],
+            roles: vec![],
+        },
+        secret,
+    );
+
+    // Launch 8 concurrent POST /infra/v1/environments requests against quota=2
+    let futs = (0..8).map(|i| {
+        let app_c = app.clone();
+        let tok_c = tok.clone();
+        async move {
+            let (st, _) = send_json(
+                &app_c,
+                Method::POST,
+                "/infra/v1/environments",
+                Some(&tok_c),
+                Some(json!({ "name": format!("race-env-{i}") })),
+            )
+            .await;
+            st
+        }
+    });
+    let statuses = futures_util::future::join_all(futs).await;
+    let created = statuses.iter().filter(|&&s| s == StatusCode::CREATED).count();
+    let limited = statuses
+        .iter()
+        .filter(|&&s| s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!(created, 2);
+    assert_eq!(limited, 6);
+
+    // Session payload size caps
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/sessions",
+        Some(&tok),
+        Some(json!({ "name": "a".repeat(257) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/sessions",
+        Some(&tok),
+        Some(json!({ "name": "ok", "command": "x".repeat(4097) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Per-tenant session quota (max 32 for non-admin)
+    for i in 0..32 {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/infra/v1/sessions",
+            Some(&tok),
+            Some(json!({ "name": format!("sess-{i}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/sessions",
+        Some(&tok),
+        Some(json!({ "name": "sess-overflow" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn sse_filters_admin_events_and_closes_when_jwt_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sse-test-secret-32-bytes-long!!";
+    let issuer = "https://auth.sse.local";
+
+    let mut cfg = InfraConfig::default();
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::Oidc,
+        pairing_token: None,
+        pairing_token_env: None,
+        oidc: Some(InfraOidcConfig {
+            issuer_url: issuer.into(),
+            client_id: "sse-client".into(),
+            admin_subjects: vec!["admin-1".into()],
+            allowed_subjects: vec!["tenant-alice".into()],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        }),
+    };
+
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    let app = build_router(state.clone());
+
+    let short_exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 1;
+    let tok = sign_hs256_jwt(
+        &JwtClaims {
+            sub: "tenant-alice".into(),
+            iss: Some(issuer.into()),
+            aud: Some(json!("sse-client")),
+            exp: Some(short_exp),
+            nbf: None,
+            email: None,
+            email_verified: None,
+            groups: vec![],
+            roles: vec![],
+        },
+        secret,
+    );
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/infra/v1/events")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Emit admin events, another tenant's event, and Alice's own event
+    state.emit_event("power.action", None, json!({ "action": "shutdown" }));
+    state.emit_event("infra.update", None, json!({ "status": "updating" }));
+    state.emit_event("config.updated", None, json!({ "infra_id": "x" }));
+    state.emit_event(
+        "session.created",
+        Some("tenant-bob".into()),
+        json!({ "name": "bob-secret" }),
+    );
+    state.emit_event(
+        "session.created",
+        Some("tenant-alice".into()),
+        json!({ "name": "alice-visible" }),
+    );
+
+    // Stream must terminate cleanly once the short-lived JWT expires (~1s)
+    let body_bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        axum::body::to_bytes(resp.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("SSE stream should close upon JWT expiration")
+    .unwrap();
+    let text = String::from_utf8_lossy(&body_bytes);
+
+    assert!(text.contains("alice-visible"), "expected Alice's own event: {text}");
+    assert!(!text.contains("power.action"), "non-admin must not receive power.action: {text}");
+    assert!(!text.contains("infra.update"), "non-admin must not receive infra.update: {text}");
+    assert!(!text.contains("config.updated"), "non-admin must not receive config.updated: {text}");
+    assert!(!text.contains("bob-secret"), "non-admin must not receive Tenant B event: {text}");
 }

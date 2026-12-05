@@ -22,6 +22,7 @@ pub struct LocalDriver {
 impl LocalDriver {
     pub fn new(config: LocalDriverConfig) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(3))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

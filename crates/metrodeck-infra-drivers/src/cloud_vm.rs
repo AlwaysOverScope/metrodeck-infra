@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use crate::{ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name};
+use crate::{
+    ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
+    validate_and_resolve_https_url, validate_dns_label,
+};
 
 /// Generic cloud-init VM driver (Hetzner, AWS, Vultr, GCP, Fly, or custom webhook API).
 pub struct CloudVmDriver {
@@ -19,6 +22,7 @@ pub struct CloudVmDriver {
 impl CloudVmDriver {
     pub fn new(config: CloudVmDriverConfig) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -49,7 +53,8 @@ impl CloudVmDriver {
 
     /// Render a tenant-scoped cloud-init userdata script for bootstrapping `ae-infra` on a new VM.
     pub fn render_cloud_init(&self, req: &ProvisionRequest, pool: &str) -> DriverResult<String> {
-        Self::validate_cloud_init_field("name", &req.name)?;
+        // Strict DNS-label validation for req.name prevents YAML/template metacharacters like `|` or `:`.
+        validate_dns_label(&req.name)?;
         Self::validate_cloud_init_field("env_id", &req.env_id)?;
         Self::validate_cloud_init_field("tenant_id", &req.tenant_id)?;
         Self::validate_cloud_init_field("pool", pool)?;
@@ -88,7 +93,8 @@ impl CloudVmDriver {
         let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
             return Ok(None);
         };
-        let mut req = self.http.post(url).json(payload);
+        let validated = validate_and_resolve_https_url(url, true).await?;
+        let mut req = self.http.post(validated).json(payload);
         if let Some(env_name) = &self.config.token_env {
             if let Ok(tok) = std::env::var(env_name) {
                 if !tok.trim().is_empty() {
@@ -108,6 +114,32 @@ impl CloudVmDriver {
         }
         Ok(resp.json::<Value>().await.ok())
     }
+
+    fn build_provision_payload(
+        &self,
+        req: &ProvisionRequest,
+        pool: &str,
+        cloud_init: &str,
+    ) -> Value {
+        // Never forward untrusted req.config for non-admin tenants.
+        let safe_config = if req.is_admin {
+            req.config.clone()
+        } else {
+            json!({})
+        };
+        json!({
+            "action": "provision",
+            "env_id": req.env_id,
+            "tenant_id": req.tenant_id,
+            "pool": pool,
+            "name": req.name,
+            "vendor": self.config.vendor,
+            "region": self.config.region,
+            "allocation_mode": req.allocation_mode,
+            "cloud_init": cloud_init,
+            "config": safe_config,
+        })
+    }
 }
 
 #[async_trait]
@@ -121,18 +153,7 @@ impl ComputeDriver for CloudVmDriver {
         let pool = tenant_pool_name("ae-tenant", &req.tenant_id);
         let cloud_init = self.render_cloud_init(req, &pool)?;
 
-        let payload = json!({
-            "action": "provision",
-            "env_id": req.env_id,
-            "tenant_id": req.tenant_id,
-            "pool": pool,
-            "name": req.name,
-            "vendor": self.config.vendor,
-            "region": self.config.region,
-            "allocation_mode": req.allocation_mode,
-            "cloud_init": cloud_init,
-            "config": req.config,
-        });
+        let payload = self.build_provision_payload(req, &pool, &cloud_init);
 
         let webhook_resp = self
             .call_webhook(self.config.provision_webhook.as_deref(), &payload)
@@ -248,8 +269,37 @@ mod tests {
 
         let bad_nul = ProvisionRequest {
             env_id: "env\0bad".into(),
-            ..valid
+            ..valid.clone()
         };
         assert!(drv.render_cloud_init(&bad_nul, &pool).is_err());
+
+        // Reject YAML block scalar `|` and mapping `:` in req.name
+        for bad in ["vm|evil", "vm:evil", "-leading", "bad_underscore", "has.dot"] {
+            let r = ProvisionRequest {
+                name: bad.into(),
+                ..valid.clone()
+            };
+            assert!(
+                drv.render_cloud_init(&r, &pool).is_err(),
+                "expected name '{bad}' to be rejected"
+            );
+        }
+
+        // Non-admin req.config is stripped before webhook forwarding; admin req.config is preserved
+        let non_admin_req = ProvisionRequest {
+            config: json!({ "instance_type": "gpu-h100-8x", "ssh_keys": ["attacker"] }),
+            is_admin: false,
+            ..valid.clone()
+        };
+        let non_admin_payload = drv.build_provision_payload(&non_admin_req, &pool, &rendered);
+        assert_eq!(non_admin_payload["config"], json!({}));
+
+        let admin_req = ProvisionRequest {
+            config: json!({ "instance_type": "cpx31" }),
+            is_admin: true,
+            ..valid
+        };
+        let admin_payload = drv.build_provision_payload(&admin_req, &pool, &rendered);
+        assert_eq!(admin_payload["config"], json!({ "instance_type": "cpx31" }));
     }
 }

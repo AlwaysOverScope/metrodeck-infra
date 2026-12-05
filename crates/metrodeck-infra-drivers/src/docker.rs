@@ -10,7 +10,7 @@ use tokio::process::Command;
 
 use crate::{
     ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
-    validate_docker_runtime,
+    validate_dns_label, validate_docker_runtime,
 };
 
 /// Docker / Podman driver provisioning isolated containers on per-tenant networks (`ae-tenant-<id>`).
@@ -163,26 +163,45 @@ impl DockerDriver {
         Ok((image, args))
     }
 
+    fn build_network_inspect_args(network: &str) -> DriverResult<Vec<String>> {
+        validate_dns_label(network)?;
+        Ok(vec![
+            "network".into(),
+            "inspect".into(),
+            "--".into(),
+            network.into(),
+        ])
+    }
+
+    fn build_network_create_args(network: &str) -> DriverResult<Vec<String>> {
+        validate_dns_label(network)?;
+        Ok(vec![
+            "network".into(),
+            "create".into(),
+            "--driver".into(),
+            "bridge".into(),
+            "--internal".into(),
+            "--label".into(),
+            "managed-by=ae-infra".into(),
+            "--".into(),
+            network.into(),
+        ])
+    }
+
     async fn ensure_tenant_network(&self, network: &str) -> DriverResult<()> {
         let runtime = self.validated_runtime()?;
+        let inspect_args = Self::build_network_inspect_args(network)?;
         let inspect = Command::new(runtime)
-            .args(["network", "inspect", network])
+            .args(&inspect_args)
             .output()
             .await
             .map_err(|e| DriverError::Command(format!("{runtime} network inspect: {e}")))?;
         if inspect.status.success() {
             return Ok(());
         }
+        let create_args = Self::build_network_create_args(network)?;
         let create = Command::new(runtime)
-            .args([
-                "network",
-                "create",
-                "--driver",
-                "bridge",
-                "--label",
-                "managed-by=ae-infra",
-                network,
-            ])
+            .args(&create_args)
             .output()
             .await
             .map_err(|e| DriverError::Command(format!("{runtime} network create: {e}")))?;
@@ -204,6 +223,7 @@ impl ComputeDriver for DockerDriver {
     async fn provision(&self, req: &ProvisionRequest) -> DriverResult<ComputeEnvironment> {
         let now = Utc::now();
         let runtime = self.validated_runtime()?;
+        validate_dns_label(&self.config.network_prefix)?;
         let network = tenant_pool_name(&self.config.network_prefix, &req.tenant_id);
         // Always generate deterministic container name; ignore untrusted req.config["container_name"].
         let container_name = Self::container_name(&req.env_id);
@@ -406,5 +426,14 @@ mod tests {
             ..req
         };
         assert!(drv.build_run_args(&flag_img, "net", &cname).is_err());
+
+        // Network inspect/create args use `--`, `--internal`, and reject invalid DNS labels
+        let inspect = DockerDriver::build_network_inspect_args("ae-tenant-alice-12345678").unwrap();
+        assert_eq!(inspect, vec!["network", "inspect", "--", "ae-tenant-alice-12345678"]);
+        let create = DockerDriver::build_network_create_args("ae-tenant-alice-12345678").unwrap();
+        assert!(create.contains(&"--internal".to_string()));
+        assert_eq!(create[create.len() - 2], "--");
+        assert_eq!(create[create.len() - 1], "ae-tenant-alice-12345678");
+        assert!(DockerDriver::build_network_create_args("--opt=evil").is_err());
     }
 }

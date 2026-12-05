@@ -6,6 +6,7 @@ pub mod proxmox;
 pub mod ssh_pool;
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::Arc;
 
 use metrodeck_infra_protocol::{
@@ -271,6 +272,250 @@ pub fn validate_loopback_http_url(raw: &str) -> DriverResult<()> {
     Ok(())
 }
 
+/// Extract an embedded IPv4 address from IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible,
+/// NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), or 6to4 (`2002::/16`) IPv6 addresses.
+pub fn unwrap_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let segs = v6.segments();
+    // IPv4-compatible ::a.b.c.d (excluding :: and ::1)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let o = v6.octets();
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let o = v6.octets();
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        let o = v6.octets();
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    // 6to4 2002::/16
+    if segs[0] == 0x2002 {
+        let o = v6.octets();
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    None
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr, allow_private_lan: bool) -> bool {
+    let o = v4.octets();
+    // Always block: 0.0.0.0/8 (unspecified), 127.0.0.0/8 (loopback),
+    // 169.254.0.0/16 (link-local / cloud IMDS), multicast, broadcast, reserved (>=240).
+    if o[0] == 0
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || o[0] >= 240
+    {
+        return true;
+    }
+    if !allow_private_lan {
+        // Block RFC1918 private + CGNAT 100.64.0.0/10
+        if v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `ip` must be blocked as an SSRF target.
+///
+/// Always blocks loopback, unspecified, link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`,
+/// `fd00:ec2::/32`), multicast/broadcast, Teredo, and IPv4-mapped / NAT64 / 6to4 encodings of those ranges.
+/// When `allow_private_lan` is `false`, also blocks RFC1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`).
+pub fn is_forbidden_ip(ip: IpAddr, allow_private_lan: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4, allow_private_lan),
+        IpAddr::V6(v6) => {
+            if let Some(embedded) = unwrap_embedded_ipv4(v6) {
+                return is_forbidden_ipv4(embedded, allow_private_lan);
+            }
+            let segs = v6.segments();
+            if v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2) // AWS IPv6 IMDS fd00:ec2::/32
+            {
+                return true;
+            }
+            if !allow_private_lan && (segs[0] & 0xfe00) == 0xfc00 {
+                // ULA fc00::/7
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn parse_literal_ip(host: &str) -> Option<IpAddr> {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed.parse::<IpAddr>().ok()
+}
+
+/// Syntactic HTTPS + SSRF host check (does not perform DNS resolution).
+pub fn validate_https_url_ssrf(raw: &str, allow_private_lan: bool) -> DriverResult<reqwest::Url> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| DriverError::Config(format!("invalid URL '{trimmed}': {e}")))?;
+    if url.scheme() != "https" {
+        return Err(DriverError::Config(format!(
+            "URL '{trimmed}' must use https://"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(DriverError::Config(
+            "URL must not contain embedded credentials".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| DriverError::Config(format!("URL '{trimmed}' missing host")))?;
+    let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_clean.is_empty()
+        || host_clean == "localhost"
+        || host_clean.ends_with(".localhost")
+    {
+        return Err(DriverError::Config(format!(
+            "URL '{trimmed}' targets forbidden loopback host '{host}'"
+        )));
+    }
+    if let Some(ip) = parse_literal_ip(&host_clean) {
+        if is_forbidden_ip(ip, allow_private_lan) {
+            return Err(DriverError::Config(format!(
+                "URL '{trimmed}' targets forbidden IP address {ip}"
+            )));
+        }
+    }
+    Ok(url)
+}
+
+/// Async HTTPS + SSRF validation including DNS resolution of the host.
+pub async fn validate_and_resolve_https_url(
+    raw: &str,
+    allow_private_lan: bool,
+) -> DriverResult<reqwest::Url> {
+    let url = validate_https_url_ssrf(raw, allow_private_lan)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| DriverError::Config("URL missing host".into()))?;
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_forbidden_ip(ip, allow_private_lan) {
+            return Err(DriverError::Config(format!(
+                "URL '{}' targets forbidden IP address {ip}",
+                raw.trim()
+            )));
+        }
+        return Ok(url);
+    }
+
+    let addrs: Vec<_> = tokio::net::lookup_host((unbracketed, port))
+        .await
+        .map_err(|e| {
+            DriverError::Http(format!("DNS resolution failed for '{unbracketed}': {e}"))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(DriverError::Http(format!(
+            "DNS resolution returned no addresses for '{unbracketed}'"
+        )));
+    }
+    for addr in addrs {
+        if is_forbidden_ip(addr.ip(), allow_private_lan) {
+            return Err(DriverError::Config(format!(
+                "URL '{}' resolved to forbidden IP address {}",
+                raw.trim(),
+                addr.ip()
+            )));
+        }
+    }
+    Ok(url)
+}
+
+/// Synchronous HTTPS + SSRF + DNS check (used inside `reqwest::redirect::Policy::custom`).
+pub fn validate_https_url_sync_dns(
+    raw: &str,
+    allow_private_lan: bool,
+) -> DriverResult<reqwest::Url> {
+    let url = validate_https_url_ssrf(raw, allow_private_lan)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| DriverError::Config("URL missing host".into()))?;
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_forbidden_ip(ip, allow_private_lan) {
+            return Err(DriverError::Config(format!(
+                "URL '{}' targets forbidden IP address {ip}",
+                raw.trim()
+            )));
+        }
+        return Ok(url);
+    }
+
+    let addrs: Vec<_> = (unbracketed, port)
+        .to_socket_addrs()
+        .map_err(|e| DriverError::Http(format!("DNS resolution failed for '{unbracketed}': {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(DriverError::Http(format!(
+            "DNS resolution returned no addresses for '{unbracketed}'"
+        )));
+    }
+    for addr in addrs {
+        if is_forbidden_ip(addr.ip(), allow_private_lan) {
+            return Err(DriverError::Config(format!(
+                "URL '{}' resolved to forbidden IP address {}",
+                raw.trim(),
+                addr.ip()
+            )));
+        }
+    }
+    Ok(url)
+}
+
+/// Validate `provisioner.digitalocean.api_url`: must be HTTPS targeting `api.digitalocean.com`.
+pub fn validate_digitalocean_api_url(raw: &str) -> DriverResult<reqwest::Url> {
+    let url = validate_https_url_ssrf(raw, false)?;
+    let host = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    if host != "api.digitalocean.com" {
+        return Err(DriverError::Config(format!(
+            "digitalocean.api_url host '{host}' must be 'api.digitalocean.com'"
+        )));
+    }
+    if let Some(port) = url.port() {
+        if port != 443 {
+            return Err(DriverError::Config(format!(
+                "digitalocean.api_url port {port} is not allowed (must be 443)"
+            )));
+        }
+    }
+    Ok(url)
+}
+
 /// Registry of active compute drivers constructed from `ProvisionerConfig`.
 pub struct DriverRegistry {
     drivers: HashMap<DriverKind, Arc<dyn ComputeDriver>>,
@@ -434,5 +679,48 @@ mod tests {
             Some(tenant_pool_name("ae-tenant", "tenant-b").as_str())
         );
         cloud.destroy(&vm).await.unwrap();
+    }
+
+    #[test]
+    fn ssrf_validator_blocks_metadata_loopback_ipv4_mapped_and_nat64() {
+        for bad in [
+            "http://example.com/api",
+            "https://127.0.0.1/api",
+            "https://localhost/api",
+            "https://sub.localhost/api",
+            "https://0.0.0.0/api",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/api",
+            "https://[::]/api",
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://[::ffff:127.0.0.1]/admin",
+            "https://[64:ff9b::169.254.169.254]/latest/meta-data",
+            "https://[64:ff9b:1::127.0.0.1]/admin",
+            "https://[fe80::1]/api",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://user:pass@example.com/api",
+        ] {
+            assert!(
+                validate_https_url_ssrf(bad, true).is_err(),
+                "expected {bad} to be rejected even when allow_private_lan=true"
+            );
+            assert!(
+                validate_https_url_ssrf(bad, false).is_err(),
+                "expected {bad} to be rejected when allow_private_lan=false"
+            );
+        }
+
+        // Private LAN allowed only when allow_private_lan=true
+        assert!(validate_https_url_ssrf("https://192.168.1.50:8006/api2/json", true).is_ok());
+        assert!(validate_https_url_ssrf("https://192.168.1.50:8006/api2/json", false).is_err());
+        assert!(validate_https_url_ssrf("https://10.0.0.5/api", false).is_err());
+        assert!(validate_https_url_ssrf("https://[fc00::1]/api", false).is_err());
+        assert!(validate_https_url_ssrf("https://[::ffff:10.0.0.1]/api", false).is_err());
+        assert!(validate_https_url_ssrf("https://[64:ff9b::10.0.0.1]/api", false).is_err());
+
+        // DigitalOcean API URL restricted to api.digitalocean.com
+        assert!(validate_digitalocean_api_url("https://api.digitalocean.com/v2").is_ok());
+        assert!(validate_digitalocean_api_url("https://evil.example.com/v2").is_err());
+        assert!(validate_digitalocean_api_url("http://api.digitalocean.com/v2").is_err());
     }
 }
