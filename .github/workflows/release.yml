@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -63,6 +63,8 @@ jobs:
   publish:
     needs: [test, build]
     if: always() && !cancelled() && github.event_name != 'pull_request' && needs.test.result == 'success' && needs.build.result != 'failure'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

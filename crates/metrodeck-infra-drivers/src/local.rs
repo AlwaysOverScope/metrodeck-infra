@@ -8,7 +8,10 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use crate::{ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name};
+use crate::{
+    ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
+    validate_loopback_http_url, validate_systemd_unit,
+};
 
 /// Local host compute driver managing workspaces, optional `tmux` sessions, or `lock-ai` endpoints.
 pub struct LocalDriver {
@@ -26,6 +29,9 @@ impl LocalDriver {
     }
 
     async fn probe_lockai(&self, endpoint: &str) -> bool {
+        if validate_loopback_http_url(endpoint).is_err() {
+            return false;
+        }
         let url = format!("{}/health", endpoint.trim_end_matches('/'));
         self.http
             .get(&url)
@@ -36,7 +42,18 @@ impl LocalDriver {
     }
 
     fn tmux_session_name(env_id: &str) -> String {
-        format!("ae-{}", env_id.chars().take(24).collect::<String>())
+        let safe: String = env_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(24)
+            .collect();
+        format!("ae-{safe}")
     }
 }
 
@@ -63,11 +80,15 @@ impl ComputeDriver for LocalDriver {
             }
         }
 
-        let use_tmux = req
-            .config
-            .get("use_tmux")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(self.config.use_tmux);
+        // Non-admin tenants cannot override use_tmux or lockai_endpoint.
+        let use_tmux = if req.is_admin {
+            req.config
+                .get("use_tmux")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(self.config.use_tmux)
+        } else {
+            self.config.use_tmux
+        };
         if use_tmux {
             let session = Self::tmux_session_name(&req.env_id);
             let out = Command::new("tmux")
@@ -83,13 +104,19 @@ impl ComputeDriver for LocalDriver {
             metadata.insert("tmux_session".into(), json!(session));
         }
 
-        let endpoint = req
-            .config
-            .get("lockai_endpoint")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| self.config.lockai_endpoint.clone())
-            .or_else(|| Some("local://host".to_string()));
+        let lockai_ep = if req.is_admin {
+            req.config
+                .get("lockai_endpoint")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| self.config.lockai_endpoint.clone())
+        } else {
+            self.config.lockai_endpoint.clone()
+        };
+        if let Some(ref ep) = lockai_ep {
+            validate_loopback_http_url(ep)?;
+        }
+        let endpoint = lockai_ep.or_else(|| Some("local://host".to_string()));
 
         Ok(ComputeEnvironment {
             id: req.env_id.clone(),
@@ -108,8 +135,9 @@ impl ComputeDriver for LocalDriver {
 
     async fn start(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
         if let Some(unit) = &self.config.systemd_unit {
+            validate_systemd_unit(unit)?;
             let out = Command::new("systemctl")
-                .args(["start", unit])
+                .args(["start", "--", unit])
                 .output()
                 .await
                 .map_err(|e| DriverError::Command(format!("systemctl start {unit}: {e}")))?;
@@ -127,8 +155,9 @@ impl ComputeDriver for LocalDriver {
 
     async fn stop(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
         if let Some(unit) = &self.config.systemd_unit {
+            validate_systemd_unit(unit)?;
             let out = Command::new("systemctl")
-                .args(["stop", unit])
+                .args(["stop", "--", unit])
                 .output()
                 .await
                 .map_err(|e| DriverError::Command(format!("systemctl stop {unit}: {e}")))?;
@@ -178,5 +207,77 @@ impl ComputeDriver for LocalDriver {
             }
         }
         Ok(env.status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrodeck_infra_protocol::SessionAllocationMode;
+
+    #[tokio::test]
+    async fn non_admin_ignores_lockai_endpoint_and_use_tmux_and_rejects_ssrf() {
+        let drv = LocalDriver::new(LocalDriverConfig {
+            lockai_endpoint: None,
+            use_tmux: false,
+            ..Default::default()
+        });
+
+        let env = drv
+            .provision(&ProvisionRequest {
+                env_id: "env-1".into(),
+                tenant_id: "alice".into(),
+                name: "box".into(),
+                allocation_mode: SessionAllocationMode::SharedHost,
+                image_or_template: None,
+                config: json!({
+                    "lockai_endpoint": "http://169.254.169.254/latest/meta-data",
+                    "use_tmux": true
+                }),
+                is_admin: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(env.endpoint.as_deref(), Some("local://host"));
+        assert!(!env.metadata.contains_key("tmux_session"));
+
+        // Configured non-loopback lockai_endpoint is rejected
+        let bad_drv = LocalDriver::new(LocalDriverConfig {
+            lockai_endpoint: Some("http://169.254.169.254".into()),
+            ..Default::default()
+        });
+        assert!(
+            bad_drv
+                .provision(&ProvisionRequest {
+                    env_id: "env-2".into(),
+                    tenant_id: "alice".into(),
+                    name: "box".into(),
+                    allocation_mode: SessionAllocationMode::SharedHost,
+                    image_or_template: None,
+                    config: json!({}),
+                    is_admin: false,
+                })
+                .await
+                .is_err()
+        );
+
+        // Valid loopback lockai_endpoint succeeds
+        let ok_drv = LocalDriver::new(LocalDriverConfig {
+            lockai_endpoint: Some("http://127.0.0.1:9000".into()),
+            ..Default::default()
+        });
+        let ok_env = ok_drv
+            .provision(&ProvisionRequest {
+                env_id: "env-3".into(),
+                tenant_id: "alice".into(),
+                name: "box".into(),
+                allocation_mode: SessionAllocationMode::SharedHost,
+                image_or_template: None,
+                config: json!({}),
+                is_admin: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok_env.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
     }
 }

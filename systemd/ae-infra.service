@@ -6,7 +6,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/ae-infra --config /etc/auto-entity-infra/config.toml
+User=ae-infra
+Group=ae-infra
+ExecStart=/usr/local/bin/metrodeck-infra --config /etc/auto-entity-infra/config.toml
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info
@@ -14,8 +16,11 @@ EnvironmentFile=-/etc/auto-entity-infra/env
 LimitNOFILE=65536
 WorkingDirectory=/var/lib/auto-entity-infra
 
-# Hardening (compatible with Docker/tmux/NUT host operations)
-NoNewPrivileges=false
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/auto-entity-infra /var/lib/auto-entity-infra
 PrivateTmp=true
 
 [Install]

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use metrodeck_infra_protocol::InfraAuthMode;
 use metrodeck_infra_server::cli::Cli;
-use metrodeck_infra_server::config::{load_config, save_config_atomic};
+use metrodeck_infra_server::config::{is_loopback_bind, load_config, save_config_atomic};
 use metrodeck_infra_server::{InfraAppState, build_router};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -85,6 +85,16 @@ async fn main() -> Result<()> {
             "Initialized ae-infra configuration"
         );
         return Ok(());
+    }
+
+    if cfg.auth.mode == InfraAuthMode::Disabled
+        && !is_loopback_bind(&cfg.bind)
+        && !cli.allow_insecure_bind
+    {
+        anyhow::bail!(
+            "refusing to bind '{}' with auth.mode = disabled; bind to loopback (127.0.0.1 / [::1]), enable pairing_token/oidc auth, or explicitly pass --allow-insecure-bind (AE_INFRA_ALLOW_INSECURE_BIND=1)",
+            cfg.bind
+        );
     }
 
     let bind_addr = cfg.bind.clone();

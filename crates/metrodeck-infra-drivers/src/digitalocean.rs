@@ -37,18 +37,57 @@ impl DigitalOceanDriver {
             })
     }
 
-    fn droplet_id(env: &ComputeEnvironment) -> DriverResult<String> {
-        env.metadata
+    fn droplet_id(env: &ComputeEnvironment) -> DriverResult<u64> {
+        let val = env
+            .metadata
             .get("droplet_id")
-            .and_then(|v| {
-                v.as_str()
-                    .map(String::from)
-                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-            })
-            .ok_or_else(|| DriverError::Config("missing metadata.droplet_id".into()))
+            .ok_or_else(|| DriverError::Config("missing metadata.droplet_id".into()))?;
+        if let Some(n) = val.as_u64() {
+            return Ok(n);
+        }
+        if let Some(s) = val.as_str() {
+            if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
+                return s
+                    .parse::<u64>()
+                    .map_err(|_| DriverError::Config(format!("invalid metadata.droplet_id '{s}'")));
+            }
+        }
+        Err(DriverError::Config(
+            "metadata.droplet_id must be a digits-only u64".into(),
+        ))
     }
 
-    async fn send_action(&self, droplet_id: &str, action_type: &str) -> DriverResult<()> {
+    fn resolve_provision_spec(&self, req: &ProvisionRequest) -> (String, String, String) {
+        if req.is_admin {
+            let region = req
+                .config
+                .get("region")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&self.config.region)
+                .to_string();
+            let size = req
+                .config
+                .get("size")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&self.config.size)
+                .to_string();
+            let image = req
+                .image_or_template
+                .as_deref()
+                .or_else(|| req.config.get("image").and_then(|v| v.as_str()))
+                .unwrap_or(&self.config.image)
+                .to_string();
+            (region, size, image)
+        } else {
+            (
+                self.config.region.clone(),
+                self.config.size.clone(),
+                self.config.image.clone(),
+            )
+        }
+    }
+
+    async fn send_action(&self, droplet_id: u64, action_type: &str) -> DriverResult<()> {
         let token = self.resolve_token()?;
         let url = format!(
             "{}/droplets/{droplet_id}/actions",
@@ -82,24 +121,7 @@ impl ComputeDriver for DigitalOceanDriver {
         let now = Utc::now();
         let token = self.resolve_token()?;
         let pool = tenant_pool_name("ae-tenant", &req.tenant_id);
-        let region = req
-            .config
-            .get("region")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.config.region)
-            .to_string();
-        let size = req
-            .config
-            .get("size")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.config.size)
-            .to_string();
-        let image = req
-            .image_or_template
-            .as_deref()
-            .or_else(|| req.config.get("image").and_then(|v| v.as_str()))
-            .unwrap_or(&self.config.image)
-            .to_string();
+        let (region, size, image) = self.resolve_provision_spec(req);
 
         let url = format!("{}/droplets", self.config.api_url.trim_end_matches('/'));
         let payload = json!({
@@ -129,8 +151,9 @@ impl ComputeDriver for DigitalOceanDriver {
         let droplet_id = body
             .pointer("/droplet/id")
             .and_then(|v| v.as_u64())
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| req.env_id.clone());
+            .ok_or_else(|| {
+                DriverError::Http("DigitalOcean response missing numeric /droplet/id".into())
+            })?;
 
         let mut metadata = BTreeMap::new();
         metadata.insert("droplet_id".into(), json!(droplet_id));
@@ -155,7 +178,7 @@ impl ComputeDriver for DigitalOceanDriver {
 
     async fn start(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
         let id = Self::droplet_id(env)?;
-        self.send_action(&id, "power_on").await?;
+        self.send_action(id, "power_on").await?;
         let mut updated = env.clone();
         updated.status = EnvironmentStatus::Running;
         updated.updated_at = Utc::now();
@@ -164,7 +187,7 @@ impl ComputeDriver for DigitalOceanDriver {
 
     async fn stop(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
         let id = Self::droplet_id(env)?;
-        self.send_action(&id, "shutdown").await?;
+        self.send_action(id, "shutdown").await?;
         let mut updated = env.clone();
         updated.status = EnvironmentStatus::Stopped;
         updated.updated_at = Utc::now();
@@ -222,5 +245,53 @@ impl ComputeDriver for DigitalOceanDriver {
             "off" | "archive" => EnvironmentStatus::Stopped,
             _ => EnvironmentStatus::Error,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrodeck_infra_protocol::SessionAllocationMode;
+
+    #[test]
+    fn validates_droplet_id_and_ignores_non_admin_overrides() {
+        let drv = DigitalOceanDriver::new(DigitalOceanDriverConfig::default());
+        let req = ProvisionRequest {
+            env_id: "env-1".into(),
+            tenant_id: "alice".into(),
+            name: "box".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: Some("custom-snapshot".into()),
+            config: json!({
+                "region": "sfo3",
+                "size": "g-40vcpu-160gb",
+                "image": "attacker-image"
+            }),
+            is_admin: false,
+        };
+        let (region, size, image) = drv.resolve_provision_spec(&req);
+        assert_eq!(region, drv.config.region);
+        assert_eq!(size, drv.config.size);
+        assert_eq!(image, drv.config.image);
+
+        let mut env = ComputeEnvironment {
+            id: "env-1".into(),
+            tenant_id: "alice".into(),
+            name: "box".into(),
+            driver: DriverKind::Digitalocean,
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            status: EnvironmentStatus::Running,
+            endpoint: None,
+            resource_pool: None,
+            metadata: BTreeMap::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        env.metadata
+            .insert("droplet_id".into(), json!("12345/../other"));
+        assert!(DigitalOceanDriver::droplet_id(&env).is_err());
+
+        env.metadata.insert("droplet_id".into(), json!("987654321"));
+        assert_eq!(DigitalOceanDriver::droplet_id(&env).unwrap(), 987654321);
     }
 }

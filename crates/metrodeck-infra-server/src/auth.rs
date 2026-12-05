@@ -74,7 +74,11 @@ pub struct JwtClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exp: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_verified: Option<bool>,
     #[serde(default)]
     pub groups: Vec<String>,
     #[serde(default)]
@@ -111,8 +115,7 @@ struct CachedJwks {
 struct CachedOAuthIdentity {
     fetched_at: Instant,
     sub: String,
-    email: Option<String>,
-    login: Option<String>,
+    verified_email: Option<String>,
 }
 
 const OAUTH_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -273,47 +276,38 @@ impl OidcVerifier {
                 .get("id")
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| AuthError::unauthorized("GitHub user response missing id"))?;
-            let login = user_val
-                .get("login")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let mut email = user_val
-                .get("email")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
 
-            // Fallback to /user/emails when user keeps their primary GitHub email private
-            if email.is_none() {
-                if let Ok(er) = self
-                    .http
-                    .get("https://api.github.com/user/emails")
-                    .header(header::USER_AGENT, "ae-infra-oidc")
-                    .header(header::ACCEPT, "application/vnd.github+json")
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                {
-                    if er.status().is_success() {
-                        if let Ok(arr) = er.json::<Vec<serde_json::Value>>().await {
-                            email = arr
-                                .iter()
-                                .find(|e| {
-                                    e.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
-                                        && e.get("verified")
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false)
+            // Always fetch verified emails from /user/emails instead of trusting unverified /user.email.
+            let mut verified_email = None;
+            if let Ok(er) = self
+                .http
+                .get("https://api.github.com/user/emails")
+                .header(header::USER_AGENT, "ae-infra-oidc")
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .bearer_auth(token)
+                .send()
+                .await
+            {
+                if er.status().is_success() {
+                    if let Ok(arr) = er.json::<Vec<serde_json::Value>>().await {
+                        verified_email = arr
+                            .iter()
+                            .find(|e| {
+                                e.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
+                                    && e.get("verified")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
+                            })
+                            .or_else(|| {
+                                arr.iter().find(|e| {
+                                    e.get("verified")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
                                 })
-                                .or_else(|| {
-                                    arr.iter().find(|e| {
-                                        e.get("verified")
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false)
-                                    })
-                                })
-                                .and_then(|e| e.get("email").and_then(|v| v.as_str()))
-                                .map(String::from);
-                        }
+                            })
+                            .and_then(|e| e.get("email").and_then(|v| v.as_str()))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
                     }
                 }
             }
@@ -321,19 +315,24 @@ impl OidcVerifier {
             let created = CachedOAuthIdentity {
                 fetched_at: Instant::now(),
                 sub: format!("github:{id_num}"),
-                email,
-                login,
+                verified_email,
             };
             let mut cache = self.oauth_cache.write().await;
             cache.insert(token_hash, created.clone());
             created
         };
 
-        let mut extra_subjects = vec![ident.sub.clone()];
-        if let Some(ref login) = ident.login {
-            extra_subjects.push(format!("github:{login}"));
-        }
-        authorize_identity(oidc, &ident.sub, &extra_subjects, ident.email, Vec::new())
+        // Use only the immutable numeric GitHub user ID (`github:{id}`), never mutable `github:{login}`.
+        let extra_subjects = vec![ident.sub.clone()];
+        let email_verified = ident.verified_email.is_some();
+        authorize_identity(
+            oidc,
+            &ident.sub,
+            &extra_subjects,
+            ident.verified_email,
+            email_verified,
+            Vec::new(),
+        )
     }
 
     pub async fn verify_jwt(
@@ -363,11 +362,15 @@ impl OidcVerifier {
         let signing_input = format!("{}.{}", parts[0], parts[1]);
 
         // Resolve which trusted OIDC issuer matches this token's `iss` claim.
-        let (matched_issuer, matched_audience, matched_jwks_uri) =
-            select_trusted_issuer(oidc, unverified_claims.iss.as_deref())?;
+        let matched = select_trusted_issuer(oidc, unverified_claims.iss.as_deref())?;
 
         match header.alg.as_str() {
             "HS256" => {
+                if matched.is_asymmetric {
+                    return Err(AuthError::unauthorized(
+                        "HS256 is not permitted for asymmetric OIDC issuer",
+                    ));
+                }
                 let secret = resolve_hs256_secret(oidc).ok_or_else(|| {
                     AuthError::unauthorized("HS256 JWT received but no HS256 secret is configured")
                 })?;
@@ -377,7 +380,7 @@ impl OidcVerifier {
             }
             "RS256" => {
                 let keys = self
-                    .fetch_jwks_for(&matched_issuer, matched_jwks_uri.as_deref())
+                    .fetch_jwks_for(&matched.issuer_url, matched.jwks_uri.as_deref())
                     .await?;
                 let rsa_keys: Vec<&JwkKey> = keys
                     .iter()
@@ -439,34 +442,43 @@ impl OidcVerifier {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        if let Some(exp) = claims.exp {
-            if now > exp + CLOCK_SKEW_SECS {
-                return Err(AuthError::unauthorized("JWT has expired"));
+        let exp = claims
+            .exp
+            .ok_or_else(|| AuthError::unauthorized("JWT missing required 'exp' claim"))?;
+        if now > exp + CLOCK_SKEW_SECS {
+            return Err(AuthError::unauthorized("JWT has expired"));
+        }
+        if let Some(nbf) = claims.nbf {
+            if now + CLOCK_SKEW_SECS < nbf {
+                return Err(AuthError::unauthorized("JWT is not yet valid (nbf)"));
             }
         }
 
-        if !matched_issuer.trim().is_empty() {
-            let expected = matched_issuer.trim_end_matches('/');
-            let actual = claims.iss.as_deref().unwrap_or("").trim_end_matches('/');
-            if actual != expected {
-                return Err(AuthError::unauthorized("JWT issuer mismatch"));
-            }
+        let expected_iss = matched.issuer_url.trim().trim_end_matches('/');
+        let actual_iss = claims.iss.as_deref().unwrap_or("").trim_end_matches('/');
+        if expected_iss.is_empty() || actual_iss != expected_iss {
+            return Err(AuthError::unauthorized("JWT issuer mismatch"));
         }
 
-        if let Some(expected_aud) = matched_audience
+        let expected_aud = matched
+            .expected_audience
             .as_deref()
-            .filter(|a| !a.trim().is_empty())
-        {
-            let matches_aud = match &claims.aud {
-                Some(serde_json::Value::String(s)) => s == expected_aud,
-                Some(serde_json::Value::Array(arr)) => arr
-                    .iter()
-                    .any(|v| v.as_str() == Some(expected_aud)),
-                _ => false,
-            };
-            if !matches_aud {
-                return Err(AuthError::unauthorized("JWT audience mismatch"));
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| {
+                AuthError::unauthorized(
+                    "OIDC audience/client_id is not configured for matched issuer",
+                )
+            })?;
+        let matches_aud = match &claims.aud {
+            Some(serde_json::Value::String(s)) => s == expected_aud,
+            Some(serde_json::Value::Array(arr)) => {
+                arr.iter().any(|v| v.as_str() == Some(expected_aud))
             }
+            _ => false,
+        };
+        if !matches_aud {
+            return Err(AuthError::unauthorized("JWT audience mismatch"));
         }
 
         let mut groups = claims.groups;
@@ -476,8 +488,21 @@ impl OidcVerifier {
             }
         }
 
-        let subs = vec![claims.sub.clone()];
-        authorize_identity(oidc, &claims.sub, &subs, claims.email, groups)
+        // Scope tenant_id / subject for secondary trusted_providers to prevent cross-issuer `sub` collisions.
+        let scoped_sub = match matched.provider_scope {
+            Some(ref provider) => format!("{provider}:{}", claims.sub),
+            None => claims.sub.clone(),
+        };
+        let subs = vec![scoped_sub.clone()];
+        let email_verified = claims.email_verified == Some(true);
+        authorize_identity(
+            oidc,
+            &scoped_sub,
+            &subs,
+            claims.email,
+            email_verified,
+            groups,
+        )
     }
 }
 
@@ -492,32 +517,109 @@ fn hash_token_hex(token: &str) -> String {
     out
 }
 
+struct MatchedIssuer {
+    issuer_url: String,
+    expected_audience: Option<String>,
+    jwks_uri: Option<String>,
+    provider_scope: Option<String>,
+    is_asymmetric: bool,
+}
+
+fn non_empty_opt(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn is_asymmetric_provider_or_issuer(
+    issuer_url: &str,
+    provider: Option<&str>,
+    jwks_uri: Option<&str>,
+) -> bool {
+    if jwks_uri.map(str::trim).is_some_and(|u| !u.is_empty()) {
+        return true;
+    }
+    if let Some(p) = provider.map(|s| s.trim().to_ascii_lowercase()) {
+        if matches!(
+            p.as_str(),
+            "google" | "gitlab" | "microsoft" | "entra" | "azuread" | "github" | "okta" | "auth0"
+        ) {
+            return true;
+        }
+    }
+    if let Ok(url) = reqwest::Url::parse(issuer_url.trim()) {
+        if let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) {
+            if host == "accounts.google.com"
+                || host == "gitlab.com"
+                || host.ends_with(".gitlab.com")
+                || host == "login.microsoftonline.com"
+                || host == "sts.windows.net"
+                || host == "github.com"
+                || host == "token.actions.githubusercontent.com"
+                || host.ends_with(".okta.com")
+                || host.ends_with(".auth0.com")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn select_trusted_issuer(
     oidc: &InfraOidcConfig,
     token_iss: Option<&str>,
-) -> Result<(String, Option<String>, Option<String>), AuthError> {
-    let actual = token_iss.unwrap_or("").trim_end_matches('/');
-    let primary = oidc.issuer_url.trim().trim_end_matches('/');
-    if primary.is_empty() || actual == primary {
-        return Ok((
-            oidc.issuer_url.clone(),
-            oidc.audience.clone(),
-            oidc.jwks_uri.clone(),
-        ));
+) -> Result<MatchedIssuer, AuthError> {
+    let actual = token_iss.unwrap_or("").trim().trim_end_matches('/');
+    if actual.is_empty() {
+        return Err(AuthError::unauthorized("JWT missing required 'iss' claim"));
     }
+
+    let primary = oidc.issuer_url.trim().trim_end_matches('/');
+    if !primary.is_empty() && actual == primary {
+        let expected_audience = non_empty_opt(oidc.audience.as_deref())
+            .or_else(|| non_empty_opt(Some(oidc.client_id.as_str())));
+        let is_asymmetric =
+            is_asymmetric_provider_or_issuer(&oidc.issuer_url, None, oidc.jwks_uri.as_deref());
+        return Ok(MatchedIssuer {
+            issuer_url: oidc.issuer_url.clone(),
+            expected_audience,
+            jwks_uri: oidc.jwks_uri.clone(),
+            provider_scope: None,
+            is_asymmetric,
+        });
+    }
+
     for tp in &oidc.trusted_providers {
         if !tp.enabled {
             continue;
         }
         let tp_iss = tp.issuer_url.trim().trim_end_matches('/');
         if !tp_iss.is_empty() && actual == tp_iss {
-            return Ok((
-                tp.issuer_url.clone(),
-                tp.audience.clone().or_else(|| oidc.audience.clone()),
-                tp.jwks_uri.clone(),
-            ));
+            let expected_audience = non_empty_opt(tp.audience.as_deref())
+                .or_else(|| non_empty_opt(tp.client_id.as_deref()))
+                .or_else(|| non_empty_opt(oidc.audience.as_deref()));
+            let scope = tp.provider.trim().to_ascii_lowercase();
+            let scope = if scope.is_empty() {
+                "provider".to_string()
+            } else {
+                scope
+            };
+            let is_asymmetric = is_asymmetric_provider_or_issuer(
+                &tp.issuer_url,
+                Some(&tp.provider),
+                tp.jwks_uri.as_deref(),
+            );
+            return Ok(MatchedIssuer {
+                issuer_url: tp.issuer_url.clone(),
+                expected_audience,
+                jwks_uri: tp.jwks_uri.clone(),
+                provider_scope: Some(scope),
+                is_asymmetric,
+            });
         }
     }
+
     Err(AuthError::unauthorized(format!(
         "JWT issuer '{actual}' is not in this Infra's trusted providers"
     )))
@@ -528,6 +630,7 @@ fn authorize_identity(
     primary_sub: &str,
     all_subs: &[String],
     email: Option<String>,
+    email_verified: bool,
     groups: Vec<String>,
 ) -> Result<TenantContext, AuthError> {
     let has_explicit_admins = !oidc.admin_subjects.is_empty()
@@ -539,12 +642,25 @@ fn authorize_identity(
         || !oidc.allowed_emails.is_empty();
     let has_member_allowlist =
         !oidc.allowed_subjects.is_empty() || !oidc.allowed_emails.is_empty();
+    let has_any_allowlist = has_explicit_admins || has_member_allowlist;
+
+    if !has_any_allowlist && !oidc.allow_open_idp_tenants {
+        return Err(AuthError::forbidden(
+            "OIDC access denied: no allowlist configured and allow_open_idp_tenants is false",
+        ));
+    }
+
+    let verified_email = if email_verified {
+        email.as_deref()
+    } else {
+        None
+    };
 
     let admin_sub_match = oidc
         .admin_subjects
         .iter()
         .any(|s| all_subs.iter().any(|cand| cand == s));
-    let admin_email_match = email.as_deref().is_some_and(|em| {
+    let admin_email_match = verified_email.is_some_and(|em| {
         oidc.admin_emails
             .iter()
             .any(|ae| ae.eq_ignore_ascii_case(em))
@@ -558,17 +674,19 @@ fn authorize_identity(
         .allowed_subjects
         .iter()
         .any(|s| all_subs.iter().any(|cand| cand == s));
-    let member_email_match = email.as_deref().is_some_and(|em| {
+    let member_email_match = verified_email.is_some_and(|em| {
         oidc.allowed_emails
             .iter()
             .any(|ae| ae.eq_ignore_ascii_case(em))
     });
     let is_member_match = member_sub_match || member_email_match;
 
-    if has_user_allowlist && !is_explicit_admin && !is_member_match {
-        return Err(AuthError::forbidden(
-            "OIDC/OAuth account is not authorized on this Infra",
-        ));
+    if !is_explicit_admin && !is_member_match {
+        if !(oidc.allow_open_idp_tenants && !has_user_allowlist) {
+            return Err(AuthError::forbidden(
+                "OIDC/OAuth account is not authorized on this Infra",
+            ));
+        }
     }
 
     // Strict RBAC when explicit admins are configured; backward-compatible single-owner admin when only allowed_* is set.
@@ -585,7 +703,7 @@ fn authorize_identity(
         is_admin,
         auth_mode: InfraAuthMode::Oidc,
         subject: Some(primary_sub.to_string()),
-        email,
+        email: verified_email.map(String::from),
         groups,
     })
 }
@@ -734,20 +852,27 @@ mod tests {
     use super::*;
     use metrodeck_infra_protocol::TrustedIdentityProvider;
 
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
     #[tokio::test]
     async fn rbac_separates_explicit_admins_from_sandboxed_members_and_supports_multi_issuer() {
         let secret = "test-shared-hs256-secret";
         let oidc = InfraOidcConfig {
-            issuer_url: "https://accounts.google.com".into(),
+            issuer_url: "https://auth.primary.local".into(),
             client_id: "auto-entity-client".into(),
             admin_emails: vec!["owner@example.com".into()],
             admin_subjects: vec!["sub-owner".into()],
             allowed_emails: vec!["friend@example.com".into()],
-            allowed_subjects: vec!["sub-friend".into()],
+            allowed_subjects: vec!["partner:sub-friend".into()],
             trusted_providers: vec![TrustedIdentityProvider {
-                provider: "gitlab".into(),
-                issuer_url: "https://gitlab.com".into(),
-                client_id: Some("gl-client".into()),
+                provider: "partner".into(),
+                issuer_url: "https://auth.partner.local".into(),
+                client_id: Some("partner-client".into()),
                 audience: None,
                 jwks_uri: None,
                 enabled: true,
@@ -756,20 +881,18 @@ mod tests {
             ..Default::default()
         };
         let verifier = OidcVerifier::new();
-        let future_exp = (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64)
-            + 3600;
+        let future_exp = now_secs() + 3600;
 
-        // 1. Owner via Google -> Admin
+        // 1. Owner via Primary -> Admin
         let owner_jwt = sign_hs256_jwt(
             &JwtClaims {
                 sub: "sub-owner".into(),
-                iss: Some("https://accounts.google.com".into()),
-                aud: None,
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("auto-entity-client")),
                 exp: Some(future_exp),
+                nbf: None,
                 email: Some("owner@example.com".into()),
+                email_verified: Some(true),
                 groups: vec![],
                 roles: vec![],
             },
@@ -779,14 +902,16 @@ mod tests {
         assert!(owner_ctx.is_admin);
         assert_eq!(owner_ctx.tenant_id, "sub-owner");
 
-        // 2. Friend via GitLab (trusted secondary issuer) -> Sandboxed non-admin Member
+        // 2. Friend via Partner (trusted secondary issuer) -> Sandboxed non-admin Member with scoped tenant_id
         let friend_jwt = sign_hs256_jwt(
             &JwtClaims {
                 sub: "sub-friend".into(),
-                iss: Some("https://gitlab.com".into()),
-                aud: None,
+                iss: Some("https://auth.partner.local".into()),
+                aud: Some(json!("partner-client")),
                 exp: Some(future_exp),
+                nbf: None,
                 email: Some("friend@example.com".into()),
+                email_verified: Some(true),
                 groups: vec![],
                 roles: vec![],
             },
@@ -794,16 +919,18 @@ mod tests {
         );
         let friend_ctx = verifier.verify_bearer(&friend_jwt, &oidc).await.unwrap();
         assert!(!friend_ctx.is_admin);
-        assert_eq!(friend_ctx.tenant_id, "sub-friend");
+        assert_eq!(friend_ctx.tenant_id, "partner:sub-friend");
 
-        // 3. Stranger from Google -> 403 Forbidden
+        // 3. Stranger from Primary -> 403 Forbidden
         let stranger_jwt = sign_hs256_jwt(
             &JwtClaims {
                 sub: "sub-stranger".into(),
-                iss: Some("https://accounts.google.com".into()),
-                aud: None,
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("auto-entity-client")),
                 exp: Some(future_exp),
+                nbf: None,
                 email: Some("stranger@example.com".into()),
+                email_verified: Some(true),
                 groups: vec![],
                 roles: vec![],
             },
@@ -817,9 +944,11 @@ mod tests {
             &JwtClaims {
                 sub: "sub-owner".into(),
                 iss: Some("https://evil.example.com".into()),
-                aud: None,
+                aud: Some(json!("auto-entity-client")),
                 exp: Some(future_exp),
+                nbf: None,
                 email: Some("owner@example.com".into()),
+                email_verified: Some(true),
                 groups: vec![],
                 roles: vec![],
             },
@@ -827,5 +956,237 @@ mod tests {
         );
         let err = verifier.verify_bearer(&rogue_jwt, &oidc).await.unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn oidc_hardening_rejects_missing_exp_nbf_bad_aud_unverified_email_empty_allowlist_and_cross_issuer_collision() {
+        let secret = "test-hardening-secret-32bytes";
+        let verifier = OidcVerifier::new();
+        let future_exp = now_secs() + 3600;
+
+        let base_oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "primary-client".into(),
+            admin_emails: vec!["admin@example.com".into()],
+            admin_subjects: vec!["sub-admin".into()],
+            allowed_emails: vec!["member@example.com".into()],
+            trusted_providers: vec![TrustedIdentityProvider {
+                provider: "partner".into(),
+                issuer_url: "https://auth.partner.local".into(),
+                client_id: Some("partner-client".into()),
+                audience: None,
+                jwks_uri: None,
+                enabled: true,
+            }],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        };
+
+        // 1. Missing exp -> 401
+        let no_exp = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "sub-admin".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("primary-client")),
+                exp: None,
+                nbf: None,
+                email: Some("admin@example.com".into()),
+                email_verified: Some(true),
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert_eq!(
+            verifier.verify_bearer(&no_exp, &base_oidc).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Future nbf -> 401
+        let future_nbf = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "sub-admin".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("primary-client")),
+                exp: Some(future_exp),
+                nbf: Some(now_secs() + 600),
+                email: Some("admin@example.com".into()),
+                email_verified: Some(true),
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert_eq!(
+            verifier.verify_bearer(&future_nbf, &base_oidc).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 3. Wrong aud -> 401
+        let wrong_aud = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "sub-admin".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("other-client")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: Some("admin@example.com".into()),
+                email_verified: Some(true),
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert_eq!(
+            verifier.verify_bearer(&wrong_aud, &base_oidc).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 4. Unverified email cannot match admin_emails / allowed_emails -> 403
+        let unverified_email = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "sub-unlisted".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("primary-client")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: Some("admin@example.com".into()),
+                email_verified: Some(false),
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert_eq!(
+            verifier
+                .verify_bearer(&unverified_email, &base_oidc)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Sub-based matching still works when email_verified is absent
+        let sub_only = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "sub-admin".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("primary-client")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: None,
+                email_verified: None,
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert!(verifier.verify_bearer(&sub_only, &base_oidc).await.unwrap().is_admin);
+
+        // 5. Empty allowlists fail closed (403) unless allow_open_idp_tenants = true
+        let empty_oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "primary-client".into(),
+            hs256_secret: Some(secret.into()),
+            allow_open_idp_tenants: false,
+            ..Default::default()
+        };
+        let valid_user = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "some-user".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("primary-client")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: Some("user@example.com".into()),
+                email_verified: Some(true),
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert_eq!(
+            verifier.verify_bearer(&valid_user, &empty_oidc).await.unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
+
+        let mut open_oidc = empty_oidc.clone();
+        open_oidc.allow_open_idp_tenants = true;
+        let open_ctx = verifier.verify_bearer(&valid_user, &open_oidc).await.unwrap();
+        assert!(!open_ctx.is_admin);
+        assert_eq!(open_ctx.tenant_id, "some-user");
+
+        // 6. Cross-issuer `sub` collision: secondary provider using primary's `sub-admin`
+        // gets scoped to `partner:sub-admin` and CANNOT match primary's `admin_subjects = ["sub-admin"]`!
+        let cross_issuer_spoof = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "sub-admin".into(),
+                iss: Some("https://auth.partner.local".into()),
+                aud: Some(json!("partner-client")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: Some("spoof@evil.example".into()),
+                email_verified: Some(true),
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert_eq!(
+            verifier
+                .verify_bearer(&cross_issuer_spoof, &base_oidc)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // 7. HS256 rejected for asymmetric issuers (Google / jwks_uri configured) -> 401
+        let google_oidc = InfraOidcConfig {
+            issuer_url: "https://accounts.google.com".into(),
+            client_id: "google-client".into(),
+            admin_subjects: vec!["sub-admin".into()],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        };
+        let google_hs256 = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "sub-admin".into(),
+                iss: Some("https://accounts.google.com".into()),
+                aud: Some(json!("google-client")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: None,
+                email_verified: None,
+                groups: vec![],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert_eq!(
+            verifier
+                .verify_bearer(&google_hs256, &google_oidc)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let jwks_oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "primary-client".into(),
+            jwks_uri: Some("https://auth.primary.local/jwks.json".into()),
+            admin_subjects: vec!["sub-admin".into()],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            verifier
+                .verify_bearer(&sub_only, &jwks_oidc)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

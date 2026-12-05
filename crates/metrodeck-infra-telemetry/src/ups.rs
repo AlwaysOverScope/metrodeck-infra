@@ -105,18 +105,51 @@ pub fn derive_ups_health(ups: &UpsTelemetry) -> HealthState {
     }
 }
 
+/// Validate `upsc_bin` against an explicit allowlist of safe NUT binary names/paths.
+pub fn validate_upsc_bin(upsc_bin: &str) -> Result<()> {
+    match upsc_bin.trim() {
+        "upsc" | "/usr/bin/upsc" | "/bin/upsc" => Ok(()),
+        other => bail!(
+            "disallowed upsc_bin '{other}' (allowed: 'upsc', '/usr/bin/upsc', '/bin/upsc')"
+        ),
+    }
+}
+
+/// Validate `ups_name` is non-empty, not a CLI flag, and uses safe NUT target characters.
+pub fn validate_ups_name(ups_name: &str) -> Result<()> {
+    let trimmed = ups_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        bail!("ups_name must be 1..=128 characters");
+    }
+    if trimmed.starts_with('-') {
+        bail!("ups_name must not start with '-'");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':'))
+    {
+        bail!("ups_name contains disallowed characters");
+    }
+    Ok(())
+}
+
 /// Execute `upsc <ups_name>` and parse its output.
 pub async fn collect_ups_telemetry(upsc_bin: &str, ups_name: &str) -> Result<UpsTelemetry> {
-    let output = Command::new(upsc_bin)
-        .arg(ups_name)
+    validate_upsc_bin(upsc_bin)?;
+    validate_ups_name(ups_name)?;
+    let bin = upsc_bin.trim();
+    let name = ups_name.trim();
+
+    let output = Command::new(bin)
+        .arg(name)
         .output()
         .await
-        .with_context(|| format!("spawn '{upsc_bin} {ups_name}'"))?;
+        .with_context(|| format!("spawn '{bin} {name}'"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "'{upsc_bin} {ups_name}' failed ({}): {}",
+            "'{bin} {name}' failed ({}): {}",
             output.status,
             stderr.trim()
         );
@@ -160,5 +193,20 @@ ups.realpower: 310.0
         let ups = parse_upsc_output(sample);
         assert_eq!(ups.health, HealthState::Critical);
         assert_eq!(ups.output_watts, Some(310.0));
+    }
+
+    #[test]
+    fn validates_upsc_bin_and_ups_name() {
+        assert!(validate_upsc_bin("upsc").is_ok());
+        assert!(validate_upsc_bin("/usr/bin/upsc").is_ok());
+        assert!(validate_upsc_bin("/bin/upsc").is_ok());
+        assert!(validate_upsc_bin("/bin/sh").is_err());
+        assert!(validate_upsc_bin("upsc; id").is_err());
+
+        assert!(validate_ups_name("ups@localhost").is_ok());
+        assert!(validate_ups_name("cyberpower@127.0.0.1:3493").is_ok());
+        assert!(validate_ups_name("-L").is_err());
+        assert!(validate_ups_name("ups; rm -rf /").is_err());
+        assert!(validate_ups_name("").is_err());
     }
 }

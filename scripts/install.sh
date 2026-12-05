@@ -4,11 +4,11 @@ set -euo pipefail
 # MetroDeck Infra (`ae-infra`) 1-line bootstrap installer
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- \
-#     --mode host-node --auth pairing-token --pairing-token "<secret>" --bind 0.0.0.0:8430
+#     --mode host-node --auth pairing-token --bind 127.0.0.1:8430
 
 MODE="host-node"
 AUTH="disabled"
-PAIRING_TOKEN=""
+PAIRING_TOKEN="${AE_INFRA_PAIRING_TOKEN:-}"
 OIDC_ISSUER=""
 OIDC_CLIENT_ID=""
 OIDC_ADMIN_SUBS=""
@@ -19,7 +19,7 @@ AUTO_UPDATE="false"
 PUBLIC_URL=""
 OPEN_PORT="false"
 USE_TAILSCALE="false"
-BIND="0.0.0.0:8430"
+BIND="127.0.0.1:8430"
 BINARY_SOURCE=""
 RELEASE_URL_BASE="${AE_INFRA_RELEASE_URL_BASE:-https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest/download}"
 INSTALL_BIN="/usr/local/bin/metrodeck-infra"
@@ -27,6 +27,7 @@ CONFIG_DIR="/etc/auto-entity-infra"
 CONFIG_PATH="${CONFIG_DIR}/config.toml"
 STATE_DIR="/var/lib/auto-entity-infra"
 SERVICE_PATH="/etc/systemd/system/ae-infra.service"
+SERVICE_USER="ae-infra"
 
 usage() {
   cat <<'EOF'
@@ -34,10 +35,10 @@ Install and register the standalone ae-infra daemon.
 
 Options:
   --mode <host-node|control-plane|local-hosted>  Infra mode (default: host-node)
-  --auth <disabled|pairing-token|oidc>           Auth mode (default: disabled)
-  --pairing-token <token>                        Shared bearer token (sets auth=pairing-token if disabled)
-  --bind <addr:port>                             Listen address (default: 0.0.0.0:8430)
-  --binary <path>                                Install from a local prebuilt ae-infra binary
+  --auth <disabled|pairing-token|oidc>           Auth mode (default: disabled on loopback; auto pairing-token on non-loopback)
+  --pairing-token <token>                        Shared bearer token (prefer AE_INFRA_PAIRING_TOKEN env var)
+  --bind <addr:port>                             Listen address (default: 127.0.0.1:8430)
+  --binary <path>                                Install from an explicit local prebuilt ae-infra binary
   -h, --help                                     Show this help
 EOF
 }
@@ -116,8 +117,36 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+is_loopback_bind() {
+  case "$1" in
+    127.*:*|\[::1\]:*|localhost:*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+generate_pairing_token() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  else
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
+  fi
+}
+
 if [[ -n "${PAIRING_TOKEN}" && "${AUTH}" == "disabled" ]]; then
   AUTH="pairing-token"
+fi
+
+GENERATED_TOKEN="false"
+if [[ "${AUTH}" == "disabled" ]] && ! is_loopback_bind "${BIND}"; then
+  echo "[metrodeck-infra] Non-loopback bind (${BIND}) requires authentication; auto-generating pairing token."
+  PAIRING_TOKEN="$(generate_pairing_token)"
+  AUTH="pairing-token"
+  GENERATED_TOKEN="true"
+fi
+
+if [[ "${AUTH}" == "pairing-token" && -z "${PAIRING_TOKEN}" ]]; then
+  PAIRING_TOKEN="$(generate_pairing_token)"
+  GENERATED_TOKEN="true"
 fi
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -135,24 +164,61 @@ case "${ARCH}" in
     ;;
 esac
 
+if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+  useradd --system --home-dir "${STATE_DIR}" --shell /usr/sbin/nologin "${SERVICE_USER}"
+fi
+
 mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
+chmod 0700 "${CONFIG_DIR}"
+chmod 0750 "${STATE_DIR}"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
 if [[ -n "${BINARY_SOURCE}" ]]; then
+  if [[ ! -f "${BINARY_SOURCE}" ]]; then
+    echo "Specified --binary does not exist: ${BINARY_SOURCE}" >&2
+    exit 1
+  fi
   echo "[metrodeck-infra] Installing local binary from ${BINARY_SOURCE} -> ${INSTALL_BIN}"
   install -m 0755 "${BINARY_SOURCE}" "${INSTALL_BIN}"
-elif [[ -x "./target/release/metrodeck-infra" ]]; then
-  echo "[metrodeck-infra] Installing locally built release binary -> ${INSTALL_BIN}"
-  install -m 0755 "./target/release/metrodeck-infra" "${INSTALL_BIN}"
-elif [[ -x "./target/debug/metrodeck-infra" ]]; then
-  echo "[metrodeck-infra] Installing locally built debug binary -> ${INSTALL_BIN}"
-  install -m 0755 "./target/debug/metrodeck-infra" "${INSTALL_BIN}"
 else
-  DOWNLOAD_URL="${RELEASE_URL_BASE}/metrodeck-infra-linux-${TARGET_ARCH}"
-  TMP_BIN="$(mktemp)"
+  ASSET_NAME="metrodeck-infra-linux-${TARGET_ARCH}"
+  DOWNLOAD_URL="${RELEASE_URL_BASE}/${ASSET_NAME}"
+  TMP_BIN="${TMP_DIR}/${ASSET_NAME}"
+  TMP_SUMS="${TMP_DIR}/SHA256SUMS.txt"
+
   echo "[metrodeck-infra] Downloading ${DOWNLOAD_URL}..."
   curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_BIN}"
+
+  EXPECTED_SHA=""
+  if curl -fsSL "${RELEASE_URL_BASE}/SHA256SUMS.txt" -o "${TMP_SUMS}" 2>/dev/null; then
+    EXPECTED_SHA="$(awk -v name="${ASSET_NAME}" '$2 == name || $2 == ("*" name) { print $1; exit }' "${TMP_SUMS}" || true)"
+  elif curl -fsSL "${DOWNLOAD_URL}.sha256" -o "${TMP_SUMS}" 2>/dev/null; then
+    EXPECTED_SHA="$(awk '{ print $1; exit }' "${TMP_SUMS}" || true)"
+  fi
+
+  if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "[metrodeck-infra] Refusing install: missing or invalid SHA-256 checksum for ${ASSET_NAME}." >&2
+    exit 1
+  fi
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(sha256sum "${TMP_BIN}" | awk '{ print $1 }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(shasum -a 256 "${TMP_BIN}" | awk '{ print $1 }')"
+  else
+    echo "[metrodeck-infra] Refusing install: neither sha256sum nor shasum is installed." >&2
+    exit 1
+  fi
+
+  if [[ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]]; then
+    echo "[metrodeck-infra] Refusing install: SHA-256 mismatch (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})." >&2
+    exit 1
+  fi
+
+  echo "[metrodeck-infra] Verified SHA-256 (${ACTUAL_SHA}) for ${ASSET_NAME}"
   install -m 0755 "${TMP_BIN}" "${INSTALL_BIN}"
-  rm -f "${TMP_BIN}"
 fi
 ln -sf "${INSTALL_BIN}" /usr/local/bin/ae-infra
 
@@ -163,9 +229,6 @@ INIT_ARGS=(
   --auth "${AUTH}"
   --bind "${BIND}"
 )
-if [[ -n "${PAIRING_TOKEN}" ]]; then
-  INIT_ARGS+=(--pairing-token "${PAIRING_TOKEN}")
-fi
 if [[ -n "${OIDC_ISSUER}" ]]; then
   INIT_ARGS+=(--oidc-issuer "${OIDC_ISSUER}")
 fi
@@ -193,16 +256,22 @@ fi
 
 if [[ ! -f "${CONFIG_PATH}" ]]; then
   echo "[ae-infra] Writing initial configuration to ${CONFIG_PATH}"
-  "${INSTALL_BIN}" "${INIT_ARGS[@]}"
-  chmod 0640 "${CONFIG_PATH}"
+  if [[ -n "${PAIRING_TOKEN}" ]]; then
+    AE_INFRA_PAIRING_TOKEN="${PAIRING_TOKEN}" "${INSTALL_BIN}" "${INIT_ARGS[@]}"
+  else
+    "${INSTALL_BIN}" "${INIT_ARGS[@]}"
+  fi
+  chmod 0600 "${CONFIG_PATH}"
+  if [[ "${GENERATED_TOKEN}" == "true" ]]; then
+    echo "[ae-infra] Generated pairing token (saved in ${CONFIG_PATH}): ${PAIRING_TOKEN}"
+  fi
 else
   echo "[ae-infra] Existing configuration preserved at ${CONFIG_PATH}"
+  chmod 0600 "${CONFIG_PATH}"
 fi
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_DIR}" "${STATE_DIR}"
 
-if [[ -f "./systemd/ae-infra.service" ]]; then
-  install -m 0644 "./systemd/ae-infra.service" "${SERVICE_PATH}"
-else
-  cat > "${SERVICE_PATH}" <<'UNIT'
+cat > "${SERVICE_PATH}" <<'UNIT'
 [Unit]
 Description=Auto-Entity Infra Host & Control-Plane Daemon (ae-infra)
 After=network-online.target
@@ -210,6 +279,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=ae-infra
+Group=ae-infra
 ExecStart=/usr/local/bin/metrodeck-infra --config /etc/auto-entity-infra/config.toml
 Restart=on-failure
 RestartSec=3
@@ -217,12 +288,16 @@ Environment=RUST_LOG=info
 EnvironmentFile=-/etc/auto-entity-infra/env
 LimitNOFILE=65536
 WorkingDirectory=/var/lib/auto-entity-infra
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/auto-entity-infra /var/lib/auto-entity-infra
 PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
 UNIT
-fi
+chmod 0644 "${SERVICE_PATH}"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload
