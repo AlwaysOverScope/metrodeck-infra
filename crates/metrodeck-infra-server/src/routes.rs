@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::SocketAddrV4;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metrodeck_infra_drivers::{
@@ -18,8 +19,10 @@ use metrodeck_infra_protocol::{
 use metrodeck_infra_telemetry::{
     evaluate_power_policy, read_hostname, validate_ups_name, validate_upsc_bin,
 };
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -32,7 +35,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use crate::auth::{AuthenticatedTenant, RequireAdmin};
+use crate::auth::{AuthenticatedTenant, RequireAdmin, authenticate_request};
 use crate::config::{is_loopback_bind, save_config_atomic};
 use crate::state::{CachedEndpoints, InfraAppState};
 use crate::updater::{validate_github_repo, validate_https_url};
@@ -41,6 +44,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REDACTED_SECRET: &str = "[REDACTED]";
 const ENDPOINTS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_SESSIONS_PER_TENANT: usize = 32;
+const MAX_SSE_STREAMS_PER_TENANT: usize = 8;
 const MAX_SESSION_NAME_BYTES: usize = 256;
 const MAX_SESSION_COMMAND_BYTES: usize = 4096;
 const MAX_ENV_NAME_BYTES: usize = 128;
@@ -214,6 +218,124 @@ fn build_cors_layer(state: &InfraAppState) -> CorsLayer {
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
 }
 
+fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
+        return None;
+    }
+
+    if trimmed.starts_with('[') {
+        let close = trimmed.find(']')?;
+        let host = trimmed[..=close].to_ascii_lowercase();
+        let rest = &trimmed[close + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some((host, Some(port)));
+    }
+
+    if let Some((host, port_str)) = trimmed.split_once(':') {
+        if host.is_empty()
+            || port_str.is_empty()
+            || port_str.contains(':')
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        Some((host.to_ascii_lowercase(), Some(port)))
+    } else {
+        Some((trimmed.to_ascii_lowercase(), None))
+    }
+}
+
+pub(crate) fn is_allowed_host_header(raw: &str, public_url: Option<&str>) -> bool {
+    let Some((host, port)) = parse_host_header(raw) else {
+        return false;
+    };
+
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+
+    if let Some(pub_raw) = public_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(pub_url) = reqwest::Url::parse(pub_raw) {
+            if let Some(pub_host) = pub_url.host_str() {
+                if host == pub_host.to_ascii_lowercase() {
+                    let port_matches = match pub_url.port() {
+                        Some(explicit_port) => port == Some(explicit_port),
+                        None => port.is_none() || port == pub_url.port_or_known_default(),
+                    };
+                    if port_matches {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// INFRA-R3-H1: Reject DNS-rebinding requests with unexpected `Host` headers when `auth.mode == Disabled`
+/// or the server is bound to loopback without a matching configured `public_url`.
+async fn host_validation_middleware(
+    State(state): State<InfraAppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let (enforce, public_url) = {
+        let cfg = state.config.read().await;
+        let is_loopback = state
+            .bound_addr
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or_else(|| is_loopback_bind(&cfg.bind));
+        let enforce = cfg.auth.mode == InfraAuthMode::Disabled || is_loopback;
+        (enforce, cfg.public_url.clone())
+    };
+
+    if enforce {
+        let mut host_headers = req.headers().get_all(header::HOST).iter();
+        let first_host = host_headers.next();
+        if host_headers.next().is_some() {
+            return ApiError::forbidden("forbidden: multiple Host headers").into_response();
+        }
+        if let Some(host_val) = first_host {
+            let Ok(host_str) = host_val.to_str() else {
+                return ApiError::forbidden("forbidden: invalid Host header encoding")
+                    .into_response();
+            };
+            if !is_allowed_host_header(host_str, public_url.as_deref()) {
+                return ApiError::forbidden(format!(
+                    "forbidden: Host header '{host_str}' is not allowed"
+                ))
+                .into_response();
+            }
+        } else if let Some(authority) = req.uri().authority() {
+            if !is_allowed_host_header(authority.as_str(), public_url.as_deref()) {
+                return ApiError::forbidden(format!(
+                    "forbidden: authority '{}' is not allowed",
+                    authority.as_str()
+                ))
+                .into_response();
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
 pub fn build_router(state: InfraAppState) -> Router {
     let cors = build_cors_layer(&state);
     Router::new()
@@ -240,8 +362,12 @@ pub fn build_router(state: InfraAppState) -> Router {
         // Tenant-scoped sessions
         .route("/infra/v1/sessions", get(list_sessions).post(create_session))
         .route("/infra/v1/sessions/{session_id}", delete(delete_session))
-        .with_state(state)
+        .with_state(state.clone())
         .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            state,
+            host_validation_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -275,6 +401,21 @@ async fn get_cached_endpoints(
         }
     }
 
+    // INFRA-R3-M4: Singleflight mutex prevents concurrent /infra/v1/info requests from
+    // spawning redundant tailscale/hostname subprocesses on cache miss.
+    let _singleflight = state.endpoints_refresh_lock.lock().await;
+    {
+        let cache = state.endpoints_cache.read().await;
+        if let Some(entry) = cache.as_ref() {
+            if entry.fetched_at.elapsed() < ENDPOINTS_CACHE_TTL
+                && entry.bind == bind
+                && entry.public_url.as_deref() == public_url
+            {
+                return entry.endpoints.clone();
+            }
+        }
+    }
+
     let bind_owned = bind.to_string();
     let pub_owned = public_url.map(String::from);
     let endpoints = tokio::task::spawn_blocking(move || {
@@ -293,7 +434,7 @@ async fn get_cached_endpoints(
     endpoints
 }
 
-async fn info(State(state): State<InfraAppState>) -> Json<InfraInfo> {
+async fn info(State(state): State<InfraAppState>, parts: Parts) -> Json<InfraInfo> {
     let cfg = state.config.read().await.clone();
     let oidc_issuer = cfg.auth.oidc.as_ref().map(|o| o.issuer_url.clone());
     let oidc_client_id = cfg.auth.oidc.as_ref().map(|o| o.client_id.clone());
@@ -324,6 +465,38 @@ async fn info(State(state): State<InfraAppState>) -> Json<InfraInfo> {
                 auth_providers.push(tp.provider.to_ascii_lowercase());
             }
         }
+    }
+
+    // INFRA-R3-M4: When auth is enabled and the caller is unauthenticated, redact internal
+    // endpoints, hostname, drivers, OS/arch, and update details — returning only minimal
+    // login discovery metadata.
+    let is_authenticated = if cfg.auth.mode == InfraAuthMode::Disabled {
+        true
+    } else {
+        authenticate_request(&parts, &state).await.is_ok()
+    };
+
+    if !is_authenticated {
+        return Json(InfraInfo {
+            infra_id: cfg.infra_id,
+            name: cfg.name,
+            kind: cfg.kind,
+            auth_mode: cfg.auth.mode,
+            oidc_issuer,
+            oidc_client_id,
+            auth_providers,
+            version: String::new(),
+            protocol_version: INFRA_PROTOCOL_VERSION.to_string(),
+            auto_update_enabled: false,
+            allow_client_ping_update: false,
+            update_channel: String::new(),
+            drivers: Vec::new(),
+            allocation_modes: Vec::new(),
+            endpoints: Vec::new(),
+            hostname: String::new(),
+            os: String::new(),
+            arch: String::new(),
+        });
     }
 
     let endpoints = get_cached_endpoints(&state, &cfg.bind, cfg.public_url.as_deref()).await;
@@ -442,7 +615,7 @@ async fn get_telemetry(
     State(state): State<InfraAppState>,
     AuthenticatedTenant(_ctx): AuthenticatedTenant,
 ) -> Json<HostTelemetrySnapshot> {
-    let snap = state.collect_and_cache_telemetry().await;
+    let snap = state.get_or_collect_telemetry().await;
     Json(snap)
 }
 
@@ -450,10 +623,50 @@ fn is_admin_only_event(event_type: &str) -> bool {
     matches!(event_type, "power.action" | "infra.update" | "config.updated")
 }
 
+struct SseStreamGuard {
+    counts: Arc<StdMutex<HashMap<String, usize>>>,
+    tenant_id: String,
+}
+
+impl Drop for SseStreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.counts.lock() {
+            if let Some(count) = map.get_mut(&self.tenant_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.tenant_id);
+                }
+            }
+        }
+    }
+}
+
 async fn events_sse(
     State(state): State<InfraAppState>,
     AuthenticatedTenant(ctx): AuthenticatedTenant,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // INFRA-R3-M6: Enforce per-tenant concurrent SSE stream cap.
+    let stream_guard = {
+        let mut map = state
+            .active_sse_streams
+            .lock()
+            .map_err(|_| ApiError::internal("SSE stream tracker lock poisoned"))?;
+        let count = map.entry(ctx.tenant_id.clone()).or_insert(0);
+        if *count >= MAX_SSE_STREAMS_PER_TENANT {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "too many concurrent SSE streams for tenant (max {MAX_SSE_STREAMS_PER_TENANT})"
+                ),
+            ));
+        }
+        *count += 1;
+        SseStreamGuard {
+            counts: state.active_sse_streams.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+        }
+    };
+
     let exp_deadline = ctx.exp.map(|exp_unix| {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -463,52 +676,71 @@ async fn events_sse(
         tokio::time::Instant::now() + Duration::from_secs(remaining_secs)
     });
     let rx = state.events_tx.subscribe();
-    let stream = stream::unfold((rx, ctx, exp_deadline), |(mut rx, ctx, deadline)| async move {
-        loop {
-            if let Some(dl) = deadline {
-                if tokio::time::Instant::now() >= dl {
-                    return None;
+    let config_rx = state.config_version_tx.subscribe();
+    let stream = stream::unfold(
+        (rx, config_rx, ctx, exp_deadline, stream_guard),
+        |(mut rx, mut config_rx, ctx, deadline, guard)| async move {
+            loop {
+                if let Some(dl) = deadline {
+                    if tokio::time::Instant::now() >= dl {
+                        return None;
+                    }
                 }
-            }
-            let recv_res = match deadline {
-                Some(dl) => match tokio::time::timeout_at(dl, rx.recv()).await {
-                    Ok(res) => res,
-                    Err(_) => return None, // Close SSE stream immediately upon JWT expiry
-                },
-                None => rx.recv().await,
-            };
-            let ev = match recv_res {
-                Ok(ev) => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            };
-            // Never deliver admin operational events to non-admin tenants.
-            if !ctx.is_admin && is_admin_only_event(&ev.event_type) {
-                continue;
-            }
-            // Enforce tenant isolation on SSE stream in OIDC mode for non-admins.
-            if let Some(ref ev_tenant) = ev.tenant_id {
-                if ctx.auth_mode == InfraAuthMode::Oidc
-                    && !ctx.is_admin
-                    && ev_tenant != &ctx.tenant_id
-                {
+                let recv_res = match deadline {
+                    Some(dl) => {
+                        tokio::select! {
+                            biased;
+                            _ = config_rx.changed() => return None, // Terminate SSE on config/auth change
+                            res = tokio::time::timeout_at(dl, rx.recv()) => match res {
+                                Ok(r) => r,
+                                Err(_) => return None, // Close SSE stream immediately upon JWT/OAuth expiry
+                            }
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = config_rx.changed() => return None, // Terminate SSE on config/auth change
+                            r = rx.recv() => r,
+                        }
+                    }
+                };
+                let ev = match recv_res {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                };
+                // Never deliver admin operational events to non-admin tenants.
+                if !ctx.is_admin && is_admin_only_event(&ev.event_type) {
                     continue;
                 }
+                // Enforce tenant isolation on SSE stream in OIDC mode for non-admins.
+                if let Some(ref ev_tenant) = ev.tenant_id {
+                    if ctx.auth_mode == InfraAuthMode::Oidc
+                        && !ctx.is_admin
+                        && ev_tenant != &ctx.tenant_id
+                    {
+                        continue;
+                    }
+                }
+                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                let sse_event = Event::default()
+                    .id(ev.id)
+                    .event(ev.event_type)
+                    .data(data);
+                return Some((
+                    Ok::<Event, Infallible>(sse_event),
+                    (rx, config_rx, ctx, deadline, guard),
+                ));
             }
-            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-            let sse_event = Event::default()
-                .id(ev.id)
-                .event(ev.event_type)
-                .data(data);
-            return Some((Ok::<Event, Infallible>(sse_event), (rx, ctx, deadline)));
-        }
-    });
+        },
+    );
 
-    Sse::new(stream).keep_alive(
+    Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
-    )
+    ))
 }
 
 fn redact_config(mut cfg: InfraConfig) -> InfraConfig {
@@ -799,9 +1031,11 @@ async fn put_config(
     RequireAdmin(_ctx): RequireAdmin,
     Json(mut new_cfg): Json<InfraConfig>,
 ) -> Result<Json<InfraConfig>, ApiError> {
+    // INFRA-R3-L1: Serialize read-merge-validate-persist-apply across concurrent PUT /infra/v1/config calls.
+    let _config_guard = state.config_write_lock.lock().await;
     let existing = state.config.read().await.clone();
 
-    // Preserve existing secrets when incoming value is "[REDACTED]" or omitted while auth mode is unchanged.
+    // Preserve pairing_token when incoming value is "[REDACTED]" or omitted while auth mode is unchanged.
     let preserve_pairing = new_cfg.auth.pairing_token.as_deref() == Some(REDACTED_SECRET)
         || (new_cfg.auth.pairing_token.is_none()
             && new_cfg.auth.mode == existing.auth.mode
@@ -813,18 +1047,12 @@ async fn put_config(
     if let (Some(new_oidc), Some(old_oidc)) =
         (new_cfg.auth.oidc.as_mut(), existing.auth.oidc.as_ref())
     {
-        let preserve_hs256 = new_oidc.hs256_secret.as_deref() == Some(REDACTED_SECRET)
-            || (new_oidc.hs256_secret.is_none()
-                && new_cfg.auth.mode == existing.auth.mode
-                && new_oidc.hs256_secret_env == old_oidc.hs256_secret_env);
-        if preserve_hs256 {
+        // INFRA-R3-L1: Only preserve hs256_secret (and github_client_secret) when incoming is
+        // explicitly Some("[REDACTED]"), so passing None cleanly clears the secret.
+        if new_oidc.hs256_secret.as_deref() == Some(REDACTED_SECRET) {
             new_oidc.hs256_secret = old_oidc.hs256_secret.clone();
         }
-        let preserve_gh_secret = new_oidc.github_client_secret.as_deref() == Some(REDACTED_SECRET)
-            || (new_oidc.github_client_secret.is_none()
-                && new_cfg.auth.mode == existing.auth.mode
-                && new_oidc.github_client_secret_env == old_oidc.github_client_secret_env);
-        if preserve_gh_secret {
+        if new_oidc.github_client_secret.as_deref() == Some(REDACTED_SECRET) {
             new_oidc.github_client_secret = old_oidc.github_client_secret.clone();
         }
     }
@@ -842,13 +1070,18 @@ async fn put_config(
 
     validate_config(&new_cfg).map_err(ApiError::bad_request)?;
 
-    save_config_atomic(&state.config_path, &new_cfg)
+    let cfg_path = state.config_path.clone();
+    let cfg_to_save = new_cfg.clone();
+    tokio::task::spawn_blocking(move || save_config_atomic(&cfg_path, &cfg_to_save))
+        .await
+        .map_err(|e| ApiError::internal(format!("config persistence task failed: {e}")))?
         .map_err(|e| ApiError::internal(format!("failed to persist config.toml: {e}")))?;
 
     let new_registry = DriverRegistry::from_config(&new_cfg.provisioner);
     *state.drivers.write().await = new_registry;
     *state.config.write().await = new_cfg.clone();
     *state.endpoints_cache.write().await = None;
+    state.bump_config_version();
 
     state.emit_event(
         "config.updated",

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use metrodeck_infra_protocol::{
@@ -9,8 +10,8 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::{
-    ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
-    validate_and_resolve_https_url, validate_dns_label,
+    ComputeDriver, DriverError, DriverResult, ProvisionRequest, SsrfSafeDnsResolver,
+    tenant_pool_name, validate_and_resolve_https_url, validate_dns_label,
 };
 
 /// Generic cloud-init VM driver (Hetzner, AWS, Vultr, GCP, Fly, or custom webhook API).
@@ -22,6 +23,7 @@ pub struct CloudVmDriver {
 impl CloudVmDriver {
     pub fn new(config: CloudVmDriverConfig) -> Self {
         let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(true)))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
             .build()
@@ -42,7 +44,7 @@ impl CloudVmDriver {
         }
         if !value
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@' | '|' | '/'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@' | '/'))
         {
             return Err(DriverError::Config(format!(
                 "cloud_vm {field} contains disallowed characters"
@@ -237,7 +239,7 @@ mod tests {
         });
         let valid = ProvisionRequest {
             env_id: "env-1".into(),
-            tenant_id: "auth0|alice@example.com".into(),
+            tenant_id: "oidc:alice@example.com".into(),
             name: "my-vm".into(),
             allocation_mode: SessionAllocationMode::VmPerSession,
             image_or_template: None,
@@ -250,8 +252,15 @@ mod tests {
         let json_line = rendered.lines().last().unwrap().trim();
         let parsed: Value = serde_json::from_str(json_line).unwrap();
         assert_eq!(parsed["env_id"], "env-1");
-        assert_eq!(parsed["tenant_id"], "auth0|alice@example.com");
+        assert_eq!(parsed["tenant_id"], "oidc:alice@example.com");
         assert_eq!(parsed["vendor"], "hetzner");
+
+        // Reject YAML block scalar `|` in tenant_id (INFRA-R3-L2)
+        let pipe_tenant = ProvisionRequest {
+            tenant_id: "auth0|alice@example.com".into(),
+            ..valid.clone()
+        };
+        assert!(drv.render_cloud_init(&pipe_tenant, &pool).is_err());
 
         // YAML newline injection in name
         let bad_name = ProvisionRequest {

@@ -11,10 +11,11 @@
 use std::cmp::Ordering;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use metrodeck_infra_drivers::{
-    validate_and_resolve_https_url, validate_https_url_ssrf, validate_https_url_sync_dns,
+    SsrfSafeDnsResolver, validate_and_resolve_https_url, validate_https_url_ssrf,
 };
 use metrodeck_infra_protocol::{InfraUpdatePolicy, UpdateRequest, UpdateResponse};
 use base64::Engine;
@@ -66,18 +67,83 @@ pub fn validate_https_url(raw: &str) -> Result<reqwest::Url, String> {
     validate_https_url_ssrf(raw, false).map_err(|e| e.to_string())
 }
 
-fn check_redirect_target(url: &reqwest::Url, hops: usize) -> Result<(), String> {
+const GITHUB_REDIRECT_ALLOWED_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "api.github.com",
+];
+
+#[derive(Debug, Clone)]
+enum RedirectScope {
+    GithubReleases,
+    ManifestOrigin(reqwest::Url),
+}
+
+fn check_redirect_target(
+    url: &reqwest::Url,
+    hops: usize,
+    scope: &RedirectScope,
+) -> Result<(), String> {
     if hops >= MAX_REDIRECT_HOPS {
         return Err(format!("too many redirects (max {MAX_REDIRECT_HOPS})"));
     }
-    validate_https_url_sync_dns(url.as_str(), false)
-        .map(|_| ())
-        .map_err(|e| format!("redirect target rejected: {e}"))
+    // Syntactic HTTPS + SSRF check; SsrfSafeDnsResolver validates DNS right before dialing.
+    validate_https_url_ssrf(url.as_str(), false)
+        .map_err(|e| format!("redirect target rejected: {e}"))?;
+
+    match scope {
+        RedirectScope::GithubReleases => {
+            let host = url
+                .host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                .unwrap_or_default();
+            let port_ok = matches!(url.port(), None | Some(443));
+            if !port_ok || !GITHUB_REDIRECT_ALLOWED_HOSTS.contains(&host.as_str()) {
+                return Err(format!(
+                    "redirect target host '{host}' is not an allowed GitHub release host"
+                ));
+            }
+        }
+        RedirectScope::ManifestOrigin(manifest_url) => {
+            if url.origin() != manifest_url.origin() {
+                return Err(format!(
+                    "redirect target '{}' does not match configured manifest_url origin",
+                    url.as_str()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
-fn build_updater_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if let Err(reason) = check_redirect_target(attempt.url(), attempt.previous().len()) {
+fn redirect_scope_for_download_url(
+    raw_url: &str,
+    policy: &InfraUpdatePolicy,
+) -> Result<RedirectScope, String> {
+    let url = validate_release_url(raw_url, policy)?;
+    if let Some(manifest_raw) = policy
+        .manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(manifest_url) = validate_https_url(manifest_raw) {
+            if url.origin() == manifest_url.origin() {
+                return Ok(RedirectScope::ManifestOrigin(manifest_url));
+            }
+        }
+    }
+    Ok(RedirectScope::GithubReleases)
+}
+
+fn build_updater_http_client(
+    timeout: Duration,
+    scope: RedirectScope,
+) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if let Err(reason) = check_redirect_target(attempt.url(), attempt.previous().len(), &scope)
+        {
             return attempt.error(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 reason,
@@ -86,6 +152,7 @@ fn build_updater_http_client(timeout: Duration) -> Result<reqwest::Client, Strin
         attempt.follow()
     });
     reqwest::Client::builder()
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(false)))
         .redirect(policy)
         .timeout(timeout)
         .user_agent(format!("ae-infra/{VERSION}"))
@@ -316,7 +383,7 @@ impl PartialOrd for SemVer {
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     match (SemVer::parse(candidate), SemVer::parse(current)) {
         (Some(a), Some(b)) => a > b,
-        _ => candidate.trim().trim_start_matches('v') != current.trim().trim_start_matches('v'),
+        _ => false,
     }
 }
 
@@ -411,13 +478,15 @@ async fn fetch_companion_sha256(
 }
 
 pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<ResolvedRelease>, String> {
-    let client = build_updater_http_client(Duration::from_secs(12))?;
-
     if let Some(manifest) = policy.manifest_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        validate_and_resolve_https_url(manifest, false)
+        let manifest_url = validate_and_resolve_https_url(manifest, false)
             .await
             .map_err(|e| e.to_string())?;
-        let resp = client
+        let manifest_client = build_updater_http_client(
+            Duration::from_secs(12),
+            RedirectScope::ManifestOrigin(manifest_url),
+        )?;
+        let resp = manifest_client
             .get(manifest)
             .send()
             .await
@@ -457,7 +526,11 @@ pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<R
             .filter(|s| !s.is_empty());
         if sha256.is_none() {
             if let Some(ref dl) = download_url {
-                sha256 = fetch_sha256_for_download_url(&client, dl).await;
+                if let Ok(dl_scope) = redirect_scope_for_download_url(dl, policy) {
+                    if let Ok(dl_client) = build_updater_http_client(Duration::from_secs(12), dl_scope) {
+                        sha256 = fetch_sha256_for_download_url(&dl_client, dl).await;
+                    }
+                }
             }
         }
         return Ok(Some(ResolvedRelease {
@@ -466,6 +539,8 @@ pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<R
             sha256,
         }));
     }
+
+    let client = build_updater_http_client(Duration::from_secs(12), RedirectScope::GithubReleases)?;
 
     let repo = policy.github_repo.trim();
     if repo.is_empty() {
@@ -611,6 +686,7 @@ async fn download_and_swap_binary(
     download_url: &str,
     expected_sha256: Option<&str>,
     ed25519_public_key_hex: Option<&str>,
+    redirect_scope: RedirectScope,
 ) -> Result<(), String> {
     validate_current_exe_path(binary_path)?;
     validate_https_url(download_url)?;
@@ -628,7 +704,7 @@ async fn download_and_swap_binary(
         .await
         .map_err(|e| e.to_string())?;
 
-    let client = build_updater_http_client(Duration::from_secs(90))?;
+    let client = build_updater_http_client(Duration::from_secs(90), redirect_scope)?;
 
     let mut resp = client
         .get(download_url)
@@ -863,8 +939,10 @@ pub async fn execute_update(state: &InfraAppState, req: UpdateRequest) -> Update
         }
         // If caller supplied an allowed release_url without an explicit sha256, try fetching companion checksum.
         if sha256.is_none() && !req.dry_run {
-            if let Ok(client) = build_updater_http_client(Duration::from_secs(12)) {
-                sha256 = fetch_sha256_for_download_url(&client, raw_url).await;
+            if let Ok(scope) = redirect_scope_for_download_url(raw_url, &policy) {
+                if let Ok(client) = build_updater_http_client(Duration::from_secs(12), scope) {
+                    sha256 = fetch_sha256_for_download_url(&client, raw_url).await;
+                }
             }
         }
     }
@@ -998,11 +1076,30 @@ pub async fn execute_update(state: &InfraAppState, req: UpdateRequest) -> Update
         };
     };
 
+    let redirect_scope = match redirect_scope_for_download_url(&url, &policy) {
+        Ok(s) => s,
+        Err(err) => {
+            return UpdateResponse {
+                current_version: VERSION.to_string(),
+                target_version,
+                available_version: None,
+                binary_path: binary_path_str,
+                status: "rejected".into(),
+                updated: false,
+                restart_scheduled: false,
+                rollback_supported: true,
+                message: err,
+                checked_at: Utc::now(),
+            };
+        }
+    };
+
     match download_and_swap_binary(
         &binary_path,
         &url,
         sha256.as_deref(),
         policy.ed25519_public_key_hex.as_deref(),
+        redirect_scope,
     )
     .await
     {
@@ -1154,24 +1251,82 @@ mod tests {
             )
             .is_err()
         );
-        // Rejected: private / metadata IP targets on redirect hops
+        // Rejected: private / metadata IP targets and non-allowlisted hosts on redirect hops
+        let gh_scope = RedirectScope::GithubReleases;
+        let manifest_scope = RedirectScope::ManifestOrigin(
+            reqwest::Url::parse("https://updates.example.com/releases.json").unwrap(),
+        );
         for bad_hop in [
             "http://github.com/file",
             "https://169.254.169.254/latest/meta-data",
             "https://127.0.0.1/bin",
             "https://10.0.0.1/bin",
             "https://[::ffff:169.254.169.254]/bin",
+            "https://evil.example.net/payload",
+            "https://github.com.evil.example/payload",
+            "https://github.com:8443/payload",
         ] {
             let u = reqwest::Url::parse(bad_hop).unwrap();
-            assert!(check_redirect_target(&u, 0).is_err());
+            assert!(
+                check_redirect_target(&u, 0, &gh_scope).is_err(),
+                "expected GitHub scope to reject {bad_hop}"
+            );
+            assert!(
+                check_redirect_target(&u, 0, &manifest_scope).is_err(),
+                "expected manifest scope to reject {bad_hop}"
+            );
         }
+        // Allowed GitHub release redirect hosts
+        for good_gh in [
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.2.0/bin",
+            "https://objects.githubusercontent.com/github-production-release-asset/bin",
+            "https://release-assets.githubusercontent.com/bin",
+            "https://api.github.com/repos/AlwaysOverScope/metrodeck-infra/releases",
+        ] {
+            let u = reqwest::Url::parse(good_gh).unwrap();
+            assert!(
+                check_redirect_target(&u, 0, &gh_scope).is_ok(),
+                "expected GitHub scope to allow {good_gh}"
+            );
+            // Custom manifest scope must NOT redirect to arbitrary GitHub hosts
+            assert!(check_redirect_target(&u, 0, &manifest_scope).is_err());
+        }
+        // Custom manifest scope allows same origin only
         assert!(
             check_redirect_target(
-                &reqwest::Url::parse("https://github.com/bin").unwrap(),
-                MAX_REDIRECT_HOPS
+                &reqwest::Url::parse("https://updates.example.com/v2/bin").unwrap(),
+                0,
+                &manifest_scope
+            )
+            .is_ok()
+        );
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse("https://other.example.com/v2/bin").unwrap(),
+                0,
+                &manifest_scope
             )
             .is_err()
         );
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse("https://github.com/bin").unwrap(),
+                MAX_REDIRECT_HOPS,
+                &gh_scope
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn is_newer_version_fails_closed_on_non_semver() {
+        assert!(is_newer_version("0.2.0", "0.1.0"));
+        assert!(is_newer_version("v1.0.0", "0.9.9"));
+        assert!(!is_newer_version("0.1.0", "0.1.0"));
+        assert!(!is_newer_version("0.0.9", "0.1.0"));
+        assert!(!is_newer_version("not-a-semver", "0.1.0"));
+        assert!(!is_newer_version("latest", "0.1.0"));
+        assert!(!is_newer_version("0.2.0", "not-a-semver"));
     }
 
     #[test]
@@ -1227,6 +1382,7 @@ mod tests {
             "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.2.0/bin",
             None,
             None,
+            RedirectScope::GithubReleases,
         )
         .await
         .unwrap_err();
@@ -1238,6 +1394,7 @@ mod tests {
             "http://example.com/bin",
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             None,
+            RedirectScope::GithubReleases,
         )
         .await
         .unwrap_err();

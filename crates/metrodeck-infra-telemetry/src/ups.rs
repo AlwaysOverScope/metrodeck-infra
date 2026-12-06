@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use metrodeck_infra_protocol::{HealthState, UpsTelemetry};
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
+
+const UPSC_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Parse raw stdout from NUT `upsc <ups_name>` into `UpsTelemetry`.
 pub fn parse_upsc_output(raw: &str) -> UpsTelemetry {
@@ -140,10 +143,12 @@ pub async fn collect_ups_telemetry(upsc_bin: &str, ups_name: &str) -> Result<Ups
     let bin = upsc_bin.trim();
     let name = ups_name.trim();
 
-    let output = Command::new(bin)
-        .arg(name)
-        .output()
+    let mut cmd = Command::new(bin);
+    cmd.arg(name).kill_on_drop(true);
+
+    let output = tokio::time::timeout(UPSC_PROBE_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| anyhow::anyhow!("'{bin} {name}' timed out after {:?}", UPSC_PROBE_TIMEOUT))?
         .with_context(|| format!("spawn '{bin} {name}'"))?;
 
     if !output.status.success() {

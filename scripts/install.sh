@@ -174,6 +174,11 @@ if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
   useradd --system --home-dir "${STATE_DIR}" --shell /usr/sbin/nologin "${SERVICE_USER}"
 fi
 
+if [[ -L "${CONFIG_DIR}" || -L "${STATE_DIR}" || -L "${CONFIG_PATH}" ]]; then
+  echo "[metrodeck-infra] Refusing install: configuration or state path must not be a symlink." >&2
+  exit 1
+fi
+
 mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
 chown root:"${SERVICE_USER}" "${CONFIG_DIR}"
 chmod 0750 "${CONFIG_DIR}"
@@ -266,12 +271,21 @@ if [[ -n "${PUBLIC_URL}" ]]; then
   INIT_ARGS+=(--public-url "${PUBLIC_URL}")
 fi
 
+if [[ -L "${CONFIG_PATH}" ]]; then
+  echo "[metrodeck-infra] Refusing install: ${CONFIG_PATH} must not be a symlink." >&2
+  exit 1
+fi
+
 if [[ ! -f "${CONFIG_PATH}" ]]; then
   echo "[ae-infra] Writing initial configuration to ${CONFIG_PATH}"
   if [[ -n "${PAIRING_TOKEN}" ]]; then
     AE_INFRA_PAIRING_TOKEN="${PAIRING_TOKEN}" "${INSTALL_BIN}" "${INIT_ARGS[@]}"
   else
     "${INSTALL_BIN}" "${INIT_ARGS[@]}"
+  fi
+  if [[ -L "${CONFIG_PATH}" ]]; then
+    echo "[metrodeck-infra] Refusing install: ${CONFIG_PATH} became a symlink." >&2
+    exit 1
   fi
   chmod 0600 "${CONFIG_PATH}"
   if [[ "${GENERATED_TOKEN}" == "true" ]]; then
@@ -283,7 +297,7 @@ else
 fi
 chown root:"${SERVICE_USER}" "${CONFIG_DIR}"
 chmod 0750 "${CONFIG_DIR}"
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${STATE_DIR}"
+chown "${SERVICE_USER}:${SERVICE_USER}" "${STATE_DIR}" "${CONFIG_PATH}"
 
 cat > "${SERVICE_PATH}" <<'UNIT'
 [Unit]
