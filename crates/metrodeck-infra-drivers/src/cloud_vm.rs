@@ -27,7 +27,7 @@ impl CloudVmDriver {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(25))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build SSRF-hardened CloudVm HTTP client");
         Self { config, http }
     }
 

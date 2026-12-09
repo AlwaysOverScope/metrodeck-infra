@@ -25,7 +25,7 @@ impl LocalDriver {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(3))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build LocalDriver HTTP client");
         Self { config, http }
     }
 

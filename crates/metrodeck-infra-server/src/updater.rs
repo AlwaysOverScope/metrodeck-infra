@@ -74,10 +74,48 @@ const GITHUB_REDIRECT_ALLOWED_HOSTS: &[&str] = &[
     "api.github.com",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RedirectScope {
     GithubReleases,
     ManifestOrigin(reqwest::Url),
+}
+
+fn manifest_parent_dir_prefix(manifest_url: &reqwest::Url) -> String {
+    let path = manifest_url.path();
+    match path.rfind('/') {
+        Some(idx) => path[..=idx].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+fn is_allowed_github_release_download_url(
+    url: &reqwest::Url,
+    policy: &InfraUpdatePolicy,
+) -> bool {
+    let repo = policy.github_repo.trim();
+    if repo.is_empty() || validate_github_repo(repo).is_err() {
+        return false;
+    }
+    if !url
+        .host_str()
+        .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("github.com"))
+        || !matches!(url.port(), None | Some(443))
+    {
+        return false;
+    }
+    let expected_prefix = format!("/{repo}/releases/download/");
+    url.path().starts_with(&expected_prefix) && url.path().len() > expected_prefix.len()
+}
+
+fn url_matches_manifest_dir_scope(url: &reqwest::Url, manifest_url: &reqwest::Url) -> bool {
+    if url.origin() != manifest_url.origin() {
+        return false;
+    }
+    if has_encoded_or_raw_traversal(url.as_str(), url) {
+        return false;
+    }
+    let prefix = manifest_parent_dir_prefix(manifest_url);
+    url.path().starts_with(&prefix) && url.path().len() > prefix.len()
 }
 
 fn check_redirect_target(
@@ -106,10 +144,11 @@ fn check_redirect_target(
             }
         }
         RedirectScope::ManifestOrigin(manifest_url) => {
-            if url.origin() != manifest_url.origin() {
+            if !url_matches_manifest_dir_scope(url, manifest_url) {
                 return Err(format!(
-                    "redirect target '{}' does not match configured manifest_url origin",
-                    url.as_str()
+                    "redirect target '{}' does not match configured manifest_url origin and directory prefix '{}'",
+                    url.as_str(),
+                    manifest_parent_dir_prefix(manifest_url)
                 ));
             }
         }
@@ -122,6 +161,11 @@ fn redirect_scope_for_download_url(
     policy: &InfraUpdatePolicy,
 ) -> Result<RedirectScope, String> {
     let url = validate_release_url(raw_url, policy)?;
+    // INFRA-R4-M3: Classify github.com/{repo}/releases/download/... as GithubReleases BEFORE
+    // checking ManifestOrigin so GitHub-hosted releases.json redirects to objects.githubusercontent.com work.
+    if is_allowed_github_release_download_url(&url, policy) {
+        return Ok(RedirectScope::GithubReleases);
+    }
     if let Some(manifest_raw) = policy
         .manifest_url
         .as_deref()
@@ -129,7 +173,9 @@ fn redirect_scope_for_download_url(
         .filter(|s| !s.is_empty())
     {
         if let Ok(manifest_url) = validate_https_url(manifest_raw) {
-            if url.origin() == manifest_url.origin() {
+            if !has_encoded_or_raw_traversal(manifest_raw, &manifest_url)
+                && url_matches_manifest_dir_scope(&url, &manifest_url)
+            {
                 return Ok(RedirectScope::ManifestOrigin(manifest_url));
             }
         }
@@ -180,28 +226,23 @@ fn has_encoded_or_raw_traversal(raw_url: &str, parsed: &reqwest::Url) -> bool {
 }
 
 /// Validate caller-provided or manifest-provided `release_url` against the configured
-/// `github_repo` or `manifest_url` origin, rejecting path traversal (raw or percent-encoded)
-/// and private/metadata/loopback IPs.
+/// `github_repo` or `manifest_url` parent directory prefix, rejecting query strings, fragments,
+/// path traversal (raw or percent-encoded), and private/metadata/loopback IPs.
 pub fn validate_release_url(raw_url: &str, policy: &InfraUpdatePolicy) -> Result<reqwest::Url, String> {
     let url = validate_https_url(raw_url)?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("release_url must not contain query strings or fragments".into());
+    }
     if has_encoded_or_raw_traversal(raw_url, &url) {
         return Err("release_url must not contain path traversal segments".into());
     }
 
     // 1. Allow official GitHub Releases download path for the configured `policy.github_repo`.
-    let repo = policy.github_repo.trim();
-    if !repo.is_empty() && validate_github_repo(repo).is_ok() {
-        if url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
-            && url.port().is_none()
-        {
-            let expected_prefix = format!("/{repo}/releases/download/");
-            if url.path().starts_with(&expected_prefix) && url.path().len() > expected_prefix.len() {
-                return Ok(url);
-            }
-        }
+    if is_allowed_github_release_download_url(&url, policy) {
+        return Ok(url);
     }
 
-    // 2. Allow same HTTPS origin as configured `policy.manifest_url`.
+    // 2. Allow same HTTPS origin and parent directory prefix as configured `policy.manifest_url`.
     if let Some(manifest_raw) = policy
         .manifest_url
         .as_deref()
@@ -209,14 +250,16 @@ pub fn validate_release_url(raw_url: &str, policy: &InfraUpdatePolicy) -> Result
         .filter(|s| !s.is_empty())
     {
         if let Ok(manifest_url) = validate_https_url(manifest_raw) {
-            if url.origin() == manifest_url.origin() {
+            if !has_encoded_or_raw_traversal(manifest_raw, &manifest_url)
+                && url_matches_manifest_dir_scope(&url, &manifest_url)
+            {
                 return Ok(url);
             }
         }
     }
 
     Err(format!(
-        "release_url '{}' is not allowed (must be https://github.com/{}/releases/download/... or match configured HTTPS manifest_url origin)",
+        "release_url '{}' is not allowed (must be https://github.com/{}/releases/download/... or under configured HTTPS manifest_url directory prefix)",
         raw_url.trim(),
         policy.github_repo.trim()
     ))
@@ -681,6 +724,30 @@ fn atomic_swap_with_backup(binary_path: &Path, tmp_path: &Path) -> Result<(), St
     Ok(())
 }
 
+fn create_staging_binary_file(tmp_path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(tmp_path)
+        .map_err(|e| format!("create staging binary {}: {e}", tmp_path.display()))
+}
+
+fn mark_staging_binary_executable(tmp_path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod 0755 staging binary {}: {e}", tmp_path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = tmp_path;
+    Ok(())
+}
+
 async fn download_and_swap_binary(
     binary_path: &Path,
     download_url: &str,
@@ -722,7 +789,8 @@ async fn download_and_swap_binary(
         }
     }
 
-    // Stage binary with a unique filename inside binary_path.parent() with mode 0o755.
+    // INFRA-R4-L2: Stage unverified binary with mode 0o600 (non-executable, owner-only).
+    // Permissions are promoted to 0o755 ONLY after SHA-256 and Ed25519 verification succeed.
     let parent_dir = binary_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -733,16 +801,7 @@ async fn download_and_swap_binary(
         .unwrap_or("metrodeck-infra");
     let tmp_path = parent_dir.join(format!(".{base_name}.new.{}", uuid::Uuid::new_v4()));
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o755);
-    }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("create staging binary {}: {e}", tmp_path.display()))?;
+    let mut file = create_staging_binary_file(&tmp_path)?;
 
     // Stream response chunks directly to tmp_path while computing SHA-256 with a strict 128 MiB cap.
     let mut hasher = Context::new(&SHA256);
@@ -765,12 +824,6 @@ async fn download_and_swap_binary(
         }
         file.sync_all()
             .map_err(|e| format!("fsync staging binary {}: {e}", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("chmod 0755 staging binary {}: {e}", tmp_path.display()))?;
-        }
         Ok(())
     }
     .await;
@@ -833,6 +886,11 @@ async fn download_and_swap_binary(
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
+    }
+
+    if let Err(err) = mark_staging_binary_executable(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     if let Err(err) = atomic_swap_with_backup(binary_path, &tmp_path) {
@@ -1417,5 +1475,119 @@ mod tests {
         let sig = kp.sign(payload);
         assert!(verify_ed25519_signature(&pk_hex, payload, sig.as_ref()).is_ok());
         assert!(verify_ed25519_signature(&pk_hex, b"tampered", sig.as_ref()).is_err());
+    }
+
+    #[test]
+    fn r4_m3_rejects_query_fragment_pins_manifest_dir_and_prioritizes_github_releases_scope() {
+        let subdir_policy = InfraUpdatePolicy {
+            github_repo: "AlwaysOverScope/metrodeck-infra".into(),
+            manifest_url: Some("https://cdn.example.com/metrodeck/infra/releases.json".into()),
+            ..Default::default()
+        };
+
+        // Query strings and fragments MUST be rejected in validate_release_url
+        for bad in [
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.2.0/bin?foo=bar",
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.2.0/bin#frag",
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.2.0/bin?",
+            "https://cdn.example.com/metrodeck/infra/v0.2.0/bin?token=1",
+            "https://cdn.example.com/metrodeck/infra/v0.2.0/bin#x",
+        ] {
+            assert!(
+                validate_release_url(bad, &subdir_policy).is_err(),
+                "expected query/fragment URL to be rejected: {bad}"
+            );
+        }
+
+        // Manifest parent directory prefix pinning in validate_release_url and ManifestOrigin redirects
+        assert!(
+            validate_release_url(
+                "https://cdn.example.com/metrodeck/infra/v0.2.0/metrodeck-infra-linux-x86_64",
+                &subdir_policy
+            )
+            .is_ok()
+        );
+        for outside in [
+            "https://cdn.example.com/other-app/bin",
+            "https://cdn.example.com/metrodeck/infra-evil/bin",
+            "https://cdn.example.com/metrodeck/other/bin",
+            "https://cdn.example.com/metrodeck/infra/",
+        ] {
+            assert!(
+                validate_release_url(outside, &subdir_policy).is_err(),
+                "expected out-of-prefix manifest release_url to be rejected: {outside}"
+            );
+        }
+
+        let scope = RedirectScope::ManifestOrigin(
+            reqwest::Url::parse("https://cdn.example.com/metrodeck/infra/releases.json").unwrap(),
+        );
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse("https://cdn.example.com/metrodeck/infra/assets/bin").unwrap(),
+                0,
+                &scope
+            )
+            .is_ok()
+        );
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse("https://cdn.example.com/other-tenant/bin").unwrap(),
+                0,
+                &scope
+            )
+            .is_err()
+        );
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse("https://cdn.example.com/metrodeck/infra-evil/bin").unwrap(),
+                0,
+                &scope
+            )
+            .is_err()
+        );
+
+        // GitHub-hosted manifest_url + GitHub release asset MUST classify as GithubReleases BEFORE ManifestOrigin
+        let gh_manifest_policy = InfraUpdatePolicy {
+            github_repo: "AlwaysOverScope/metrodeck-infra".into(),
+            manifest_url: Some(
+                "https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest/download/releases.json"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let dl_scope = redirect_scope_for_download_url(
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.2.0/metrodeck-infra-linux-x86_64",
+            &gh_manifest_policy,
+        )
+        .unwrap();
+        assert_eq!(dl_scope, RedirectScope::GithubReleases);
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse(
+                    "https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Signature=abc"
+                )
+                .unwrap(),
+                0,
+                &dl_scope
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r4_l2_staging_binary_created_0600_and_chmod_0755_only_when_promoted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join(".metrodeck-infra.new.test");
+        let _file = create_staging_binary_file(&staged).unwrap();
+        let initial_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(initial_mode, 0o600);
+
+        mark_staging_binary_executable(&staged).unwrap();
+        let final_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(final_mode, 0o755);
     }
 }

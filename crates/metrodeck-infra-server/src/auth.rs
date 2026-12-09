@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,11 +26,14 @@ use crate::state::InfraAppState;
 const CLOCK_SKEW_SECS: i64 = 30;
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_JWKS_CACHE_ENTRIES: usize = 64;
+const MAX_OIDC_DOCUMENT_BYTES: usize = 1024 * 1024; // 1 MiB cap for OIDC discovery & JWKS responses
 const OAUTH_CACHE_TTL: Duration = Duration::from_secs(300);
 const OAUTH_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
-const MAX_OAUTH_CACHE_ENTRIES: usize = 512;
+const MAX_OAUTH_VALID_CACHE_ENTRIES: usize = 512;
+const MAX_OAUTH_NEGATIVE_CACHE_ENTRIES: usize = 512;
 const GITHUB_PROBE_WINDOW: Duration = Duration::from_secs(60);
 const GITHUB_PROBE_MAX_PER_WINDOW: usize = 30;
+const GITHUB_PROBE_GLOBAL_MAX_PER_WINDOW: usize = 120;
 const MAX_GITHUB_PROBE_IPS: usize = 1024;
 
 #[derive(Debug)]
@@ -138,25 +141,61 @@ struct CachedOAuthIdentity {
 }
 
 #[derive(Clone)]
-enum CachedOAuthEntry {
-    Valid(CachedOAuthIdentity),
-    Invalid { fetched_at: Instant, reason: String },
+struct CachedOAuthNegative {
+    fetched_at: Instant,
+    reason: String,
 }
 
-impl CachedOAuthEntry {
-    fn fetched_at(&self) -> Instant {
-        match self {
-            Self::Valid(v) => v.fetched_at,
-            Self::Invalid { fetched_at, .. } => *fetched_at,
-        }
-    }
+#[derive(Default)]
+struct GithubProbeLimiter {
+    by_ip: HashMap<String, VecDeque<Instant>>,
+    global: VecDeque<Instant>,
+}
 
-    fn is_expired(&self) -> bool {
-        match self {
-            Self::Valid(v) => v.fetched_at.elapsed() >= OAUTH_CACHE_TTL,
-            Self::Invalid { fetched_at, .. } => fetched_at.elapsed() >= OAUTH_NEGATIVE_CACHE_TTL,
+/// Normalize client IP rate-limit keys so IPv6 hosts on a `/64` allocation cannot evade
+/// per-IP caps by rotating across `/128` addresses.
+fn normalize_rate_limit_ip_key(client_ip: &str) -> String {
+    let trimmed = client_ip.trim();
+    match trimmed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Ok(IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            let segs = v6.segments();
+            let prefix = Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0);
+            format!("{prefix}/64")
+        }
+        Err(_) => trimmed.to_string(),
+    }
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, AuthError> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(AuthError::unauthorized(format!(
+                "{label} response size {len} exceeds maximum allowed {max_bytes} bytes"
+            )));
         }
     }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AuthError::unauthorized(format!("{label} response read error: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AuthError::unauthorized(format!(
+                "{label} response exceeded maximum allowed {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// Verifier supporting multi-provider OIDC Discovery + JWKS (RS256), primary-only HMAC-SHA256 (HS256),
@@ -164,8 +203,9 @@ impl CachedOAuthEntry {
 pub struct OidcVerifier {
     http: reqwest::Client,
     jwks_cache: RwLock<HashMap<String, CachedJwks>>,
-    oauth_cache: RwLock<HashMap<String, CachedOAuthEntry>>,
-    github_probe_by_ip: Mutex<HashMap<String, VecDeque<Instant>>>,
+    oauth_valid_cache: RwLock<HashMap<String, CachedOAuthIdentity>>,
+    oauth_negative_cache: RwLock<HashMap<String, CachedOAuthNegative>>,
+    github_probe_limiter: Mutex<GithubProbeLimiter>,
 }
 
 impl OidcVerifier {
@@ -175,12 +215,13 @@ impl OidcVerifier {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build SSRF-hardened OIDC HTTP client");
         Self {
             http,
             jwks_cache: RwLock::new(HashMap::new()),
-            oauth_cache: RwLock::new(HashMap::new()),
-            github_probe_by_ip: Mutex::new(HashMap::new()),
+            oauth_valid_cache: RwLock::new(HashMap::new()),
+            oauth_negative_cache: RwLock::new(HashMap::new()),
+            github_probe_limiter: Mutex::new(GithubProbeLimiter::default()),
         }
     }
 
@@ -207,13 +248,31 @@ impl OidcVerifier {
         );
     }
 
-    async fn insert_oauth_bounded(&self, key: String, entry: CachedOAuthEntry) {
-        let mut cache = self.oauth_cache.write().await;
-        cache.retain(|_, v| !v.is_expired());
-        while cache.len() >= MAX_OAUTH_CACHE_ENTRIES {
+    async fn insert_oauth_valid_bounded(&self, key: String, entry: CachedOAuthIdentity) {
+        self.oauth_negative_cache.write().await.remove(&key);
+        let mut cache = self.oauth_valid_cache.write().await;
+        cache.retain(|_, v| v.fetched_at.elapsed() < OAUTH_CACHE_TTL);
+        while cache.len() >= MAX_OAUTH_VALID_CACHE_ENTRIES {
             if let Some(oldest_key) = cache
                 .iter()
-                .min_by_key(|(_, v)| v.fetched_at())
+                .min_by_key(|(_, v)| v.fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        cache.insert(key, entry);
+    }
+
+    async fn insert_oauth_negative_bounded(&self, key: String, entry: CachedOAuthNegative) {
+        let mut cache = self.oauth_negative_cache.write().await;
+        cache.retain(|_, v| v.fetched_at.elapsed() < OAUTH_NEGATIVE_CACHE_TTL);
+        while cache.len() >= MAX_OAUTH_NEGATIVE_CACHE_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at)
                 .map(|(k, _)| k.clone())
             {
                 cache.remove(&oldest_key);
@@ -225,12 +284,41 @@ impl OidcVerifier {
     }
 
     async fn acquire_github_probe_slot(&self, client_ip: &str) -> Result<(), AuthError> {
-        let mut guard = self.github_probe_by_ip.lock().await;
+        self.acquire_github_probe_slot_with_limits(
+            client_ip,
+            GITHUB_PROBE_MAX_PER_WINDOW,
+            GITHUB_PROBE_GLOBAL_MAX_PER_WINDOW,
+        )
+        .await
+    }
+
+    async fn acquire_github_probe_slot_with_limits(
+        &self,
+        client_ip: &str,
+        per_ip_max: usize,
+        global_max: usize,
+    ) -> Result<(), AuthError> {
+        let ip_key = normalize_rate_limit_ip_key(client_ip);
+        let mut limiter = self.github_probe_limiter.lock().await;
         let now = Instant::now();
 
-        if guard.len() >= MAX_GITHUB_PROBE_IPS && !guard.contains_key(client_ip) {
-            // First prune stale timestamps across all IPs and drop empty buckets.
-            guard.retain(|_, q| {
+        // 1. Prune and enforce global outbound GitHub verification cap first.
+        while let Some(&front) = limiter.global.front() {
+            if now.duration_since(front) >= GITHUB_PROBE_WINDOW {
+                limiter.global.pop_front();
+            } else {
+                break;
+            }
+        }
+        if limiter.global.len() >= global_max {
+            return Err(AuthError::too_many_requests(
+                "global GitHub OAuth verification rate limit exceeded; retry shortly",
+            ));
+        }
+
+        // 2. Keep per-IP map strictly bounded.
+        if limiter.by_ip.len() >= MAX_GITHUB_PROBE_IPS && !limiter.by_ip.contains_key(&ip_key) {
+            limiter.by_ip.retain(|_, q| {
                 while let Some(&front) = q.front() {
                     if now.duration_since(front) >= GITHUB_PROBE_WINDOW {
                         q.pop_front();
@@ -240,21 +328,21 @@ impl OidcVerifier {
                 }
                 !q.is_empty()
             });
-            // If still at capacity, evict the least-recently-active IP bucket.
-            while guard.len() >= MAX_GITHUB_PROBE_IPS {
-                if let Some(oldest_ip) = guard
+            while limiter.by_ip.len() >= MAX_GITHUB_PROBE_IPS {
+                if let Some(oldest_ip) = limiter
+                    .by_ip
                     .iter()
                     .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
                     .map(|(k, _)| k.clone())
                 {
-                    guard.remove(&oldest_ip);
+                    limiter.by_ip.remove(&oldest_ip);
                 } else {
                     break;
                 }
             }
         }
 
-        let queue = guard.entry(client_ip.to_string()).or_default();
+        let queue = limiter.by_ip.entry(ip_key).or_default();
         while let Some(&front) = queue.front() {
             if now.duration_since(front) >= GITHUB_PROBE_WINDOW {
                 queue.pop_front();
@@ -262,12 +350,13 @@ impl OidcVerifier {
                 break;
             }
         }
-        if queue.len() >= GITHUB_PROBE_MAX_PER_WINDOW {
+        if queue.len() >= per_ip_max {
             return Err(AuthError::too_many_requests(
                 "GitHub OAuth verification rate limit exceeded; retry shortly",
             ));
         }
         queue.push_back(now);
+        limiter.global.push_back(now);
         Ok(())
     }
 
@@ -311,7 +400,9 @@ impl OidcVerifier {
                     resp.status().as_u16()
                 )));
             }
-            let doc: OidcDiscoveryDoc = resp.json().await.map_err(|e| {
+            let doc_bytes =
+                read_bounded_response_bytes(resp, MAX_OIDC_DOCUMENT_BYTES, "OIDC discovery").await?;
+            let doc: OidcDiscoveryDoc = serde_json::from_slice(&doc_bytes).map_err(|e| {
                 AuthError::unauthorized(format!("invalid OIDC discovery document: {e}"))
             })?;
             doc.jwks_uri
@@ -332,9 +423,9 @@ impl OidcVerifier {
                 resp.status().as_u16()
             )));
         }
-        let jwks: JwksDocument = resp
-            .json()
-            .await
+        let jwks_bytes =
+            read_bounded_response_bytes(resp, MAX_OIDC_DOCUMENT_BYTES, "JWKS").await?;
+        let jwks: JwksDocument = serde_json::from_slice(&jwks_bytes)
             .map_err(|e| AuthError::unauthorized(format!("invalid JWKS JSON: {e}")))?;
 
         self.insert_jwks_bounded(cache_key, jwks.keys.clone()).await;
@@ -400,149 +491,155 @@ impl OidcVerifier {
             .map(|(cid, _)| cid.as_str())
             .unwrap_or("pat");
         let token_hash = hash_token_hex(&format!("{cache_scope}:{token}"));
-        let cached = {
-            let cache = self.oauth_cache.read().await;
+        let cached_valid = {
+            let cache = self.oauth_valid_cache.read().await;
             cache
                 .get(&token_hash)
-                .filter(|c| !c.is_expired())
+                .filter(|c| c.fetched_at.elapsed() < OAUTH_CACHE_TTL)
                 .cloned()
         };
 
-        let ident = match cached {
-            Some(CachedOAuthEntry::Valid(c)) => c,
-            Some(CachedOAuthEntry::Invalid { reason, .. }) => {
-                return Err(AuthError::unauthorized(reason));
+        let ident = if let Some(valid) = cached_valid {
+            valid
+        } else {
+            let cached_neg = {
+                let cache = self.oauth_negative_cache.read().await;
+                cache
+                    .get(&token_hash)
+                    .filter(|c| c.fetched_at.elapsed() < OAUTH_NEGATIVE_CACHE_TTL)
+                    .cloned()
+            };
+            if let Some(neg) = cached_neg {
+                return Err(AuthError::unauthorized(neg.reason));
             }
-            None => {
-                self.acquire_github_probe_slot(client_ip).await?;
 
-                let id_num: u64 = if let Some((client_id, client_secret)) = oauth_app {
-                    validate_github_client_id(&client_id)?;
-                    // Verify audience binding: token MUST belong to this configured GitHub OAuth app.
-                    let check_url =
-                        format!("https://api.github.com/applications/{client_id}/token");
-                    let resp = self
-                        .http
-                        .post(&check_url)
-                        .header(header::USER_AGENT, "ae-infra-oidc")
-                        .header(header::ACCEPT, "application/vnd.github+json")
-                        .basic_auth(&client_id, Some(&client_secret))
-                        .json(&json!({ "access_token": token }))
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            AuthError::unauthorized(format!("GitHub OAuth check failed: {e}"))
-                        })?;
-                    if !resp.status().is_success() {
-                        let reason = format!(
-                            "GitHub rejected OAuth token for configured app (HTTP {})",
-                            resp.status().as_u16()
-                        );
-                        self.insert_oauth_bounded(
-                            token_hash,
-                            CachedOAuthEntry::Invalid {
-                                fetched_at: Instant::now(),
-                                reason: reason.clone(),
-                            },
-                        )
-                        .await;
-                        return Err(AuthError::unauthorized(reason));
-                    }
-                    let app_val: serde_json::Value = resp.json().await.map_err(|e| {
-                        AuthError::unauthorized(format!("Invalid GitHub app token JSON: {e}"))
-                    })?;
-                    app_val
-                        .pointer("/user/id")
-                        .and_then(|v| v.as_u64())
-                        .ok_or_else(|| {
-                            AuthError::unauthorized("GitHub app token response missing /user/id")
-                        })?
-                } else {
-                    // Explicitly opted-in unverified PAT mode (`allow_unverified_github_pat = true`).
-                    let resp = self
-                        .http
-                        .get("https://api.github.com/user")
-                        .header(header::USER_AGENT, "ae-infra-oidc")
-                        .header(header::ACCEPT, "application/vnd.github+json")
-                        .bearer_auth(token)
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            AuthError::unauthorized(format!("GitHub OAuth check failed: {e}"))
-                        })?;
-                    if !resp.status().is_success() {
-                        let reason = format!(
-                            "GitHub rejected OAuth token (HTTP {})",
-                            resp.status().as_u16()
-                        );
-                        self.insert_oauth_bounded(
-                            token_hash,
-                            CachedOAuthEntry::Invalid {
-                                fetched_at: Instant::now(),
-                                reason: reason.clone(),
-                            },
-                        )
-                        .await;
-                        return Err(AuthError::unauthorized(reason));
-                    }
-                    let user_val: serde_json::Value = resp.json().await.map_err(|e| {
-                        AuthError::unauthorized(format!("Invalid GitHub user JSON: {e}"))
-                    })?;
-                    user_val
-                        .get("id")
-                        .and_then(|v| v.as_u64())
-                        .ok_or_else(|| AuthError::unauthorized("GitHub user response missing id"))?
-                };
+            self.acquire_github_probe_slot(client_ip).await?;
 
-                // Always fetch verified emails from /user/emails instead of trusting unverified /user.email.
-                let mut verified_email = None;
-                if let Ok(er) = self
+            let id_num: u64 = if let Some((client_id, client_secret)) = oauth_app {
+                validate_github_client_id(&client_id)?;
+                // Verify audience binding: token MUST belong to this configured GitHub OAuth app.
+                let check_url = format!("https://api.github.com/applications/{client_id}/token");
+                let resp = self
                     .http
-                    .get("https://api.github.com/user/emails")
+                    .post(&check_url)
+                    .header(header::USER_AGENT, "ae-infra-oidc")
+                    .header(header::ACCEPT, "application/vnd.github+json")
+                    .basic_auth(&client_id, Some(&client_secret))
+                    .json(&json!({ "access_token": token }))
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        AuthError::unauthorized(format!("GitHub OAuth check failed: {e}"))
+                    })?;
+                if !resp.status().is_success() {
+                    let reason = format!(
+                        "GitHub rejected OAuth token for configured app (HTTP {})",
+                        resp.status().as_u16()
+                    );
+                    self.insert_oauth_negative_bounded(
+                        token_hash,
+                        CachedOAuthNegative {
+                            fetched_at: Instant::now(),
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                    return Err(AuthError::unauthorized(reason));
+                }
+                let app_val: serde_json::Value = resp.json().await.map_err(|e| {
+                    AuthError::unauthorized(format!("Invalid GitHub app token JSON: {e}"))
+                })?;
+                app_val
+                    .pointer("/user/id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        AuthError::unauthorized("GitHub app token response missing /user/id")
+                    })?
+            } else {
+                // Explicitly opted-in unverified PAT mode (`allow_unverified_github_pat = true`).
+                let resp = self
+                    .http
+                    .get("https://api.github.com/user")
                     .header(header::USER_AGENT, "ae-infra-oidc")
                     .header(header::ACCEPT, "application/vnd.github+json")
                     .bearer_auth(token)
                     .send()
                     .await
-                {
-                    if er.status().is_success() {
-                        if let Ok(arr) = er.json::<Vec<serde_json::Value>>().await {
-                            verified_email = arr
-                                .iter()
-                                .find(|e| {
-                                    e.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
-                                        && e.get("verified")
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false)
+                    .map_err(|e| {
+                        AuthError::unauthorized(format!("GitHub OAuth check failed: {e}"))
+                    })?;
+                if !resp.status().is_success() {
+                    let reason = format!(
+                        "GitHub rejected OAuth token (HTTP {})",
+                        resp.status().as_u16()
+                    );
+                    self.insert_oauth_negative_bounded(
+                        token_hash,
+                        CachedOAuthNegative {
+                            fetched_at: Instant::now(),
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                    return Err(AuthError::unauthorized(reason));
+                }
+                let user_val: serde_json::Value = resp.json().await.map_err(|e| {
+                    AuthError::unauthorized(format!("Invalid GitHub user JSON: {e}"))
+                })?;
+                user_val
+                    .get("id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| AuthError::unauthorized("GitHub user response missing id"))?
+            };
+
+            // Always fetch verified emails from /user/emails instead of trusting unverified /user.email.
+            let mut verified_email = None;
+            if let Ok(er) = self
+                .http
+                .get("https://api.github.com/user/emails")
+                .header(header::USER_AGENT, "ae-infra-oidc")
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .bearer_auth(token)
+                .send()
+                .await
+            {
+                if er.status().is_success() {
+                    if let Ok(arr) = er.json::<Vec<serde_json::Value>>().await {
+                        verified_email = arr
+                            .iter()
+                            .find(|e| {
+                                e.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
+                                    && e.get("verified")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
+                            })
+                            .or_else(|| {
+                                arr.iter().find(|e| {
+                                    e.get("verified")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
                                 })
-                                .or_else(|| {
-                                    arr.iter().find(|e| {
-                                        e.get("verified")
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false)
-                                    })
-                                })
-                                .and_then(|e| e.get("email").and_then(|v| v.as_str()))
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty());
-                        }
+                            })
+                            .and_then(|e| e.get("email").and_then(|v| v.as_str()))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
                     }
                 }
-
-                let now_unix = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let created = CachedOAuthIdentity {
-                    fetched_at: Instant::now(),
-                    expires_at_unix: now_unix.saturating_add(OAUTH_CACHE_TTL.as_secs() as i64),
-                    sub: format!("github:{id_num}"),
-                    verified_email,
-                };
-                self.insert_oauth_bounded(token_hash, CachedOAuthEntry::Valid(created.clone()))
-                    .await;
-                created
             }
+
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let created = CachedOAuthIdentity {
+                fetched_at: Instant::now(),
+                expires_at_unix: now_unix.saturating_add(OAUTH_CACHE_TTL.as_secs() as i64),
+                sub: format!("github:{id_num}"),
+                verified_email,
+            };
+            self.insert_oauth_valid_bounded(token_hash, created.clone())
+                .await;
+            created
         };
 
         // Use only the immutable numeric GitHub user ID (`github:{id}`), never mutable `github:{login}`.
@@ -803,7 +900,10 @@ fn non_empty_opt(val: Option<&str>) -> Option<String> {
 
 fn is_well_known_asymmetric_issuer(issuer_url: &str) -> bool {
     if let Ok(url) = reqwest::Url::parse(issuer_url.trim()) {
-        if let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) {
+        if let Some(host) = url
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        {
             if host == "accounts.google.com"
                 || host == "gitlab.com"
                 || host.ends_with(".gitlab.com")
@@ -913,6 +1013,20 @@ fn email_matches_issuer_scoped_list(
     }
 }
 
+fn is_reserved_secondary_subject(sub: &str, oidc: &InfraOidcConfig) -> bool {
+    let lower = sub.to_ascii_lowercase();
+    if lower.starts_with("github:") {
+        return true;
+    }
+    for tp in &oidc.trusted_providers {
+        let scope = canonical_issuer_scope(&tp.provider, &tp.issuer_url);
+        if lower.starts_with(&format!("{scope}:")) {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn authorize_identity(
     oidc: &InfraOidcConfig,
@@ -925,6 +1039,18 @@ fn authorize_identity(
     issuer_scope: Option<&str>,
     exp: Option<i64>,
 ) -> Result<TenantContext, AuthError> {
+    // INFRA-R4-M4: Prevent primary-issuer subjects from colliding with reserved secondary
+    // provider/GitHub namespaces (`github:` or `<provider>:<hash12>:`).
+    if is_primary_issuer
+        && (is_reserved_secondary_subject(primary_sub, oidc)
+            || all_subs
+                .iter()
+                .any(|cand| is_reserved_secondary_subject(cand, oidc)))
+    {
+        return Err(AuthError::forbidden(
+            "OIDC subject uses a reserved secondary provider namespace prefix",
+        ));
+    }
     let has_explicit_admins = !oidc.admin_subjects.is_empty()
         || !oidc.admin_emails.is_empty()
         || !oidc.admin_groups.is_empty();
@@ -1541,18 +1667,20 @@ mod tests {
         }
         assert!(verifier.jwks_cache.read().await.len() <= MAX_JWKS_CACHE_ENTRIES);
 
-        for i in 0..(MAX_OAUTH_CACHE_ENTRIES + 40) {
+        for i in 0..(MAX_OAUTH_NEGATIVE_CACHE_ENTRIES + 40) {
             verifier
-                .insert_oauth_bounded(
+                .insert_oauth_negative_bounded(
                     format!("tok-{i}"),
-                    CachedOAuthEntry::Invalid {
+                    CachedOAuthNegative {
                         fetched_at: Instant::now(),
                         reason: "bad".into(),
                     },
                 )
                 .await;
         }
-        assert!(verifier.oauth_cache.read().await.len() <= MAX_OAUTH_CACHE_ENTRIES);
+        assert!(
+            verifier.oauth_negative_cache.read().await.len() <= MAX_OAUTH_NEGATIVE_CACHE_ENTRIES
+        );
     }
 
     #[tokio::test]
@@ -1827,7 +1955,7 @@ mod tests {
             assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         }
         assert!(
-            verifier.github_probe_by_ip.lock().await.is_empty(),
+            verifier.github_probe_limiter.lock().await.by_ip.is_empty(),
             "malformed tokens must not consume GitHub probe rate-limit slots"
         );
 
@@ -1848,14 +1976,57 @@ mod tests {
         );
         assert!(verifier.acquire_github_probe_slot("198.51.100.2").await.is_ok());
 
-        // Map stays strictly bounded <= MAX_GITHUB_PROBE_IPS
-        for i in 0..(MAX_GITHUB_PROBE_IPS + 50) {
-            verifier
-                .acquire_github_probe_slot(&format!("203.0.113.{}", i))
+        // INFRA-R4-M2: IPv6 addresses in the same /64 share a single bucket; distinct /64s are separate.
+        let v6_verifier = OidcVerifier::new();
+        for i in 0..GITHUB_PROBE_MAX_PER_WINDOW {
+            v6_verifier
+                .acquire_github_probe_slot(&format!("2001:db8:abcd:1234::{:x}", i + 1))
                 .await
                 .unwrap();
         }
-        assert!(verifier.github_probe_by_ip.lock().await.len() <= MAX_GITHUB_PROBE_IPS);
+        assert_eq!(
+            v6_verifier
+                .acquire_github_probe_slot("2001:db8:abcd:1234:ffff:ffff:ffff:9999")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(
+            v6_verifier
+                .acquire_github_probe_slot("2001:db8:abcd:1235::1")
+                .await
+                .is_ok()
+        );
+
+        // INFRA-R4-M2: Global outbound GitHub verification cap (120/min) triggers across distinct IPs.
+        let global_verifier = OidcVerifier::new();
+        for i in 0..GITHUB_PROBE_GLOBAL_MAX_PER_WINDOW {
+            let ip = format!("198.51.{}.{}", (i / 200) + 1, (i % 200) + 1);
+            global_verifier
+                .acquire_github_probe_slot(&ip)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            global_verifier
+                .acquire_github_probe_slot("198.51.99.99")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Per-IP map stays strictly bounded <= MAX_GITHUB_PROBE_IPS
+        let map_verifier = OidcVerifier::new();
+        for i in 0..(MAX_GITHUB_PROBE_IPS + 50) {
+            let ip = format!("203.0.{}.{}", i / 250, i % 250);
+            map_verifier
+                .acquire_github_probe_slot_with_limits(&ip, GITHUB_PROBE_MAX_PER_WINDOW, usize::MAX)
+                .await
+                .unwrap();
+        }
+        assert!(map_verifier.github_probe_limiter.lock().await.by_ip.len() <= MAX_GITHUB_PROBE_IPS);
     }
 
     #[tokio::test]
@@ -1967,19 +2138,112 @@ mod tests {
         let expected_exp = now_secs() + OAUTH_CACHE_TTL.as_secs() as i64;
         let tok_hash = hash_token_hex(&format!("pat:{token}"));
         verifier
-            .insert_oauth_bounded(
+            .insert_oauth_valid_bounded(
                 tok_hash,
-                CachedOAuthEntry::Valid(CachedOAuthIdentity {
+                CachedOAuthIdentity {
                     fetched_at: Instant::now(),
                     expires_at_unix: expected_exp,
                     sub: "github:4242".into(),
                     verified_email: Some("gh-member@example.com".into()),
-                }),
+                },
             )
             .await;
         let gh_ctx = verifier.verify_bearer(token, &gh_oidc).await.unwrap();
         assert!(!gh_ctx.is_admin);
         assert_eq!(gh_ctx.tenant_id, "github:4242");
         assert_eq!(gh_ctx.exp, Some(expected_exp));
+
+        // INFRA-R4-M2: Flooding negative OAuth cache MUST NOT evict valid cached user sessions!
+        for i in 0..(MAX_OAUTH_NEGATIVE_CACHE_ENTRIES + 100) {
+            verifier
+                .insert_oauth_negative_bounded(
+                    format!("bogus-tok-{i}"),
+                    CachedOAuthNegative {
+                        fetched_at: Instant::now(),
+                        reason: "rejected".into(),
+                    },
+                )
+                .await;
+        }
+        let still_cached = verifier.verify_bearer(token, &gh_oidc).await.unwrap();
+        assert_eq!(still_cached.tenant_id, "github:4242");
+    }
+
+    #[tokio::test]
+    async fn primary_issuer_rejects_reserved_secondary_sub_prefixes_and_trailing_dot_asymmetric_issuers() {
+        let secret = "test-r4-m4-secret-32-bytes-long!";
+        let partner_iss = "https://auth.partner.local";
+        let partner_scope = canonical_issuer_scope("partner", partner_iss);
+        let verifier = OidcVerifier::new();
+        let future_exp = now_secs() + 3600;
+
+        let oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "cid".into(),
+            admin_subjects: vec![
+                "github:999".into(),
+                format!("{partner_scope}:partner-admin"),
+            ],
+            allow_open_idp_tenants: true,
+            trusted_providers: vec![TrustedIdentityProvider {
+                provider: "partner".into(),
+                issuer_url: partner_iss.into(),
+                client_id: Some("partner-cid".into()),
+                audience: None,
+                jwks_uri: None,
+                enabled: true,
+            }],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        };
+
+        // Primary issuer attempting sub = "github:999" MUST be rejected with 403
+        for spoofed_sub in [
+            "github:999",
+            "GitHub:999",
+            &format!("{partner_scope}:partner-admin"),
+        ] {
+            let jwt = sign_hs256_jwt(
+                &JwtClaims {
+                    sub: spoofed_sub.to_string(),
+                    iss: Some("https://auth.primary.local".into()),
+                    aud: Some(json!("cid")),
+                    exp: Some(future_exp),
+                    nbf: None,
+                    email: None,
+                    email_verified: None,
+                    groups: vec![],
+                    roles: vec![],
+                },
+                secret,
+            );
+            let err = verifier.verify_bearer(&jwt, &oidc).await.unwrap_err();
+            assert_eq!(
+                err.status,
+                StatusCode::FORBIDDEN,
+                "expected primary sub '{spoofed_sub}' to be rejected"
+            );
+        }
+
+        // Secondary provider / GitHub using its own scoped sub still succeeds
+        let gh_admin = authorize_identity(
+            &oidc,
+            "github:999",
+            &["github:999".into()],
+            None,
+            false,
+            vec![],
+            false,
+            Some("github"),
+            Some(future_exp),
+        )
+        .unwrap();
+        assert!(gh_admin.is_admin);
+
+        // INFRA-R4-L4: Trailing dots on well-known asymmetric issuers are still recognized (HS256 rejected)
+        assert!(is_well_known_asymmetric_issuer("https://accounts.google.com."));
+        assert!(is_well_known_asymmetric_issuer("https://accounts.google.com.."));
+        assert!(is_well_known_asymmetric_issuer("https://corp.okta.com."));
+        assert!(is_well_known_asymmetric_issuer("https://my.auth0.com."));
     }
 }

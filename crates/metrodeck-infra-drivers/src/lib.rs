@@ -34,6 +34,13 @@ pub enum DriverError {
     Command(String),
     #[error("driver '{0}' is not enabled on this infra")]
     NotEnabled(DriverKind),
+    #[error("driver provision failed and orphan cleanup failed: {message}")]
+    OrphanPending {
+        message: String,
+        endpoint: Option<String>,
+        resource_pool: Option<String>,
+        metadata: std::collections::BTreeMap<String, Value>,
+    },
 }
 
 pub type DriverResult<T> = Result<T, DriverError>;
@@ -656,6 +663,10 @@ impl DriverRegistry {
             .get(&kind)
             .cloned()
             .ok_or(DriverError::NotEnabled(kind))
+    }
+
+    pub fn register(&mut self, driver: Arc<dyn ComputeDriver>) {
+        self.drivers.insert(driver.kind(), driver);
     }
 
     pub fn enabled_kinds(&self) -> Vec<DriverKind> {
