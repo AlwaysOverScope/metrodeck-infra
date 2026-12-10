@@ -20,6 +20,21 @@ use crate::{
 const PROXMOX_TASK_POLL_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const PROXMOX_TASK_POLL_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const PROXMOX_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(180);
+const PROXMOX_TASK_ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXMOX_STOP_POLL_TIMEOUT: Duration = Duration::from_secs(60);
+
+enum TaskPollError {
+    Timeout(DriverError),
+    Failed(DriverError),
+}
+
+impl TaskPollError {
+    fn into_driver_error(self) -> DriverError {
+        match self {
+            Self::Timeout(e) | Self::Failed(e) => e,
+        }
+    }
+}
 
 /// Proxmox VE REST API driver supporting template cloning, per-tenant resource pools
 /// (`ae-tenant-<id>`), and VM/LXC lifecycle operations.
@@ -323,7 +338,7 @@ impl ProxmoxDriver {
         Ok(trimmed)
     }
 
-    fn build_task_status_url(base: &str, node: &str, upid: &str) -> DriverResult<reqwest::Url> {
+    fn build_task_url(base: &str, node: &str, upid: &str) -> DriverResult<reqwest::Url> {
         let upid = Self::validate_upid(upid)?;
         let mut url = reqwest::Url::parse(base)
             .map_err(|e| DriverError::Config(format!("invalid proxmox base URL: {e}")))?;
@@ -332,22 +347,37 @@ impl ProxmoxDriver {
                 .path_segments_mut()
                 .map_err(|_| DriverError::Config("proxmox base URL cannot be a base".into()))?;
             segs.pop_if_empty();
-            segs.extend(["nodes", node, "tasks", upid, "status"]);
+            segs.extend(["nodes", node, "tasks", upid]);
         }
         Ok(url)
     }
 
+    fn build_task_status_url(base: &str, node: &str, upid: &str) -> DriverResult<reqwest::Url> {
+        let mut url = Self::build_task_url(base, node, upid)?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| DriverError::Config("proxmox base URL cannot be a base".into()))?;
+            segs.push("status");
+        }
+        Ok(url)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn poll_task_until_done(
         &self,
         client: &reqwest::Client,
         base: &str,
         node: &str,
         upid: &str,
+        task_label: &str,
+        require_ok_exit: bool,
         initial_backoff: Duration,
         max_backoff: Duration,
         timeout: Duration,
-    ) -> DriverResult<()> {
-        let status_url = Self::build_task_status_url(base, node, upid)?;
+    ) -> Result<(), TaskPollError> {
+        let status_url =
+            Self::build_task_status_url(base, node, upid).map_err(TaskPollError::Failed)?;
         let deadline = Instant::now() + timeout;
         let mut backoff = initial_backoff.max(Duration::from_millis(5));
         let max_backoff = max_backoff.max(backoff);
@@ -357,27 +387,28 @@ impl ProxmoxDriver {
             if let Some(auth) = self.auth_header() {
                 req = req.header("Authorization", auth);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| DriverError::Http(format!("proxmox task poll '{upid}': {e}")))?;
+            let resp = req.send().await.map_err(|e| {
+                TaskPollError::Failed(DriverError::Http(format!("proxmox task poll '{upid}': {e}")))
+            })?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(DriverError::Http(format!(
+                return Err(TaskPollError::Failed(DriverError::Http(format!(
                     "proxmox task poll '{upid}' failed (HTTP {status}): {body}"
-                )));
+                ))));
             }
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| DriverError::Http(format!("proxmox task poll JSON: {e}")))?;
+            let body: Value = resp.json().await.map_err(|e| {
+                TaskPollError::Failed(DriverError::Http(format!("proxmox task poll JSON: {e}")))
+            })?;
             let task_status = body
                 .pointer("/data/status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
 
             if task_status.eq_ignore_ascii_case("stopped") {
+                if !require_ok_exit {
+                    return Ok(());
+                }
                 let exitstatus = body
                     .pointer("/data/exitstatus")
                     .and_then(|v| v.as_str())
@@ -385,21 +416,101 @@ impl ProxmoxDriver {
                 if exitstatus == "OK" {
                     return Ok(());
                 }
-                return Err(DriverError::Http(format!(
-                    "proxmox clone task '{upid}' failed with exitstatus '{exitstatus}'"
-                )));
+                return Err(TaskPollError::Failed(DriverError::Http(format!(
+                    "proxmox {task_label} task '{upid}' failed with exitstatus '{exitstatus}'"
+                ))));
             }
 
             let now = Instant::now();
             if now >= deadline {
-                return Err(DriverError::Http(format!(
-                    "proxmox clone task '{upid}' timed out after {:?}",
+                return Err(TaskPollError::Timeout(DriverError::Http(format!(
+                    "proxmox {task_label} task '{upid}' timed out after {:?}",
                     timeout
-                )));
+                ))));
             }
             let sleep_for = backoff.min(deadline.saturating_duration_since(now));
             tokio::time::sleep(sleep_for).await;
             backoff = backoff.saturating_mul(2).min(max_backoff);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn abort_and_wait_task(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        node: &str,
+        upid: &str,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+        wait_timeout: Duration,
+    ) {
+        if let Ok(task_url) = Self::build_task_url(base, node, upid) {
+            let mut abort_req = client.delete(task_url);
+            if let Some(auth) = self.auth_header() {
+                abort_req = abort_req.header("Authorization", auth);
+            }
+            match abort_req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    tracing::warn!(node, upid, "aborted timed-out Proxmox task");
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        node,
+                        upid,
+                        status = %status,
+                        body = %body.trim(),
+                        "Proxmox task abort returned non-success status"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(node, upid, error = %err, "failed to send Proxmox task abort");
+                }
+            }
+        }
+        // Poll briefly until the aborted task finishes stopping so VM config lock is released.
+        let _ = self
+            .poll_task_until_done(
+                client,
+                base,
+                node,
+                upid,
+                "abort",
+                false,
+                initial_backoff,
+                max_backoff,
+                wait_timeout,
+            )
+            .await;
+    }
+
+    fn orphan_pending_error(
+        err: DriverError,
+        cleanup_err: String,
+        node: &str,
+        vm_type: &str,
+        vmid: u64,
+        pool: &str,
+        template_vmid: Option<u64>,
+    ) -> DriverError {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("node".into(), json!(node));
+        metadata.insert("vm_type".into(), json!(vm_type));
+        metadata.insert("vmid".into(), json!(vmid));
+        metadata.insert("pool".into(), json!(pool));
+        if let Some(tpl) = template_vmid {
+            metadata.insert("template_vmid".into(), json!(tpl));
+        }
+        metadata.insert("orphan_cleanup_error".into(), json!(cleanup_err));
+        DriverError::OrphanPending {
+            message: format!(
+                "{err}; orphan cleanup failed for {vm_type}/{vmid} on '{node}': {cleanup_err}"
+            ),
+            endpoint: Some(format!("pve://{node}/{vm_type}/{vmid}")),
+            resource_pool: Some(pool.to_string()),
+            metadata,
         }
     }
 
@@ -410,7 +521,7 @@ impl ProxmoxDriver {
         node: &str,
         vm_type: &str,
         vmid: u64,
-    ) {
+    ) -> Result<(), String> {
         let del_url = format!(
             "{base}/nodes/{node}/{vm_type}/{vmid}?purge=1&destroy-unreferenced-disks=1"
         );
@@ -421,6 +532,7 @@ impl ProxmoxDriver {
         match del_req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 tracing::info!(node, vm_type, vmid, "cleaned up orphaned cloned Proxmox VM");
+                Ok(())
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -431,8 +543,9 @@ impl ProxmoxDriver {
                     vmid,
                     status = %status,
                     body = %body.trim(),
-                    "best-effort cleanup of cloned Proxmox VM returned error"
+                    "cleanup of cloned Proxmox VM returned error"
                 );
+                Err(format!("HTTP {}: {}", status.as_u16(), body.trim()))
             }
             Err(err) => {
                 tracing::warn!(
@@ -440,8 +553,9 @@ impl ProxmoxDriver {
                     vm_type,
                     vmid,
                     error = %err,
-                    "best-effort cleanup of cloned Proxmox VM failed"
+                    "cleanup of cloned Proxmox VM failed"
                 );
+                Err(err.to_string())
             }
         }
     }
@@ -516,19 +630,52 @@ impl ProxmoxDriver {
                         base,
                         &node,
                         upid,
+                        "clone",
+                        true,
                         poll_initial_backoff,
                         poll_max_backoff,
                         poll_timeout,
                     )
                     .await
                 }
-                None => Err(DriverError::Http(
+                None => Err(TaskPollError::Failed(DriverError::Http(
                     "proxmox clone response missing task UPID in 'data'".into(),
-                )),
+                ))),
             };
-            if let Err(err) = poll_res {
-                self.cleanup_cloned_vm(client, base, &node, &vm_type, vmid)
-                    .await;
+            if let Err(poll_err) = poll_res {
+                // INFRA-R4-M1: On clone timeout, abort the running UPID task and poll briefly
+                // until stopped before attempting VM deletion.
+                if matches!(poll_err, TaskPollError::Timeout(_)) {
+                    if let Some(ref upid) = upid_opt {
+                        let abort_wait = poll_timeout
+                            .clamp(Duration::from_millis(100), PROXMOX_TASK_ABORT_WAIT_TIMEOUT);
+                        self.abort_and_wait_task(
+                            client,
+                            base,
+                            &node,
+                            upid,
+                            poll_initial_backoff,
+                            poll_max_backoff,
+                            abort_wait,
+                        )
+                        .await;
+                    }
+                }
+                let err = poll_err.into_driver_error();
+                if let Err(cleanup_err) = self
+                    .cleanup_cloned_vm(client, base, &node, &vm_type, vmid)
+                    .await
+                {
+                    return Err(Self::orphan_pending_error(
+                        err,
+                        cleanup_err,
+                        &node,
+                        &vm_type,
+                        vmid,
+                        &pool,
+                        template_vmid,
+                    ));
+                }
                 return Err(err);
             }
         }
@@ -548,8 +695,20 @@ impl ProxmoxDriver {
         };
         if let Err(err) = start_res {
             if cloned {
-                self.cleanup_cloned_vm(client, base, &node, &vm_type, vmid)
-                    .await;
+                if let Err(cleanup_err) = self
+                    .cleanup_cloned_vm(client, base, &node, &vm_type, vmid)
+                    .await
+                {
+                    return Err(Self::orphan_pending_error(
+                        err,
+                        cleanup_err,
+                        &node,
+                        &vm_type,
+                        vmid,
+                        &pool,
+                        template_vmid,
+                    ));
+                }
             }
             return Err(err);
         }
@@ -576,6 +735,80 @@ impl ProxmoxDriver {
             created_at: now,
             updated_at: now,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn destroy_against_base(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        env: &ComputeEnvironment,
+        poll_initial_backoff: Duration,
+        poll_max_backoff: Duration,
+        stop_poll_timeout: Duration,
+    ) -> DriverResult<()> {
+        validate_dns_label(&self.config.pool_prefix)?;
+        let (node, vm_type, vmid) = Self::extract_vmid(env)?;
+
+        // Verify VM ownership / tenant pool membership BEFORE stopping or deleting.
+        let expected_pool = tenant_pool_name(&self.config.pool_prefix, &env.tenant_id);
+        if let Some(ref recorded_pool) = env.resource_pool {
+            if recorded_pool != &expected_pool {
+                return Err(DriverError::Config(format!(
+                    "refusing to destroy VM {vmid}: resource_pool '{recorded_pool}' does not match tenant pool '{expected_pool}'"
+                )));
+            }
+        }
+        self.verify_vm_in_tenant_pool(client, base, &expected_pool, &node, &vm_type, vmid)
+            .await?;
+
+        // INFRA-R4-M1: Stop the VM and poll the returned stop UPID until complete before sending DELETE.
+        let stop_url = format!("{base}/nodes/{node}/{vm_type}/{vmid}/status/stop");
+        let mut stop_req = client.post(&stop_url);
+        if let Some(auth) = self.auth_header() {
+            stop_req = stop_req.header("Authorization", auth);
+        }
+        if let Ok(stop_resp) = stop_req.send().await {
+            if stop_resp.status().is_success() {
+                if let Ok(body) = stop_resp.json::<Value>().await {
+                    if let Some(stop_upid) = body
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.poll_task_until_done(
+                            client,
+                            base,
+                            &node,
+                            stop_upid,
+                            "stop",
+                            true,
+                            poll_initial_backoff,
+                            poll_max_backoff,
+                            stop_poll_timeout,
+                        )
+                        .await
+                        .map_err(TaskPollError::into_driver_error)?;
+                    }
+                }
+            }
+        }
+
+        let del_url = format!("{base}/nodes/{node}/{vm_type}/{vmid}");
+        let mut del_req = client.delete(&del_url);
+        if let Some(auth) = self.auth_header() {
+            del_req = del_req.header("Authorization", auth);
+        }
+        let resp = del_req
+            .send()
+            .await
+            .map_err(|e| DriverError::Http(format!("proxmox destroy: {e}")))?;
+        if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DriverError::Http(format!("proxmox destroy failed: {body}")));
+        }
+        Ok(())
     }
 }
 
@@ -649,42 +882,15 @@ impl ComputeDriver for ProxmoxDriver {
         validate_dns_label(&self.config.pool_prefix)?;
         let base = self.validated_base_url().await?;
         let client = self.build_client()?;
-        let (node, vm_type, vmid) = Self::extract_vmid(env)?;
-
-        // Verify VM ownership / tenant pool membership BEFORE stopping or deleting.
-        let expected_pool = tenant_pool_name(&self.config.pool_prefix, &env.tenant_id);
-        if let Some(ref recorded_pool) = env.resource_pool {
-            if recorded_pool != &expected_pool {
-                return Err(DriverError::Config(format!(
-                    "refusing to destroy VM {vmid}: resource_pool '{recorded_pool}' does not match tenant pool '{expected_pool}'"
-                )));
-            }
-        }
-        self.verify_vm_in_tenant_pool(&client, &base, &expected_pool, &node, &vm_type, vmid)
-            .await?;
-
-        // Attempt stop before delete.
-        let stop_url = format!("{base}/nodes/{node}/{vm_type}/{vmid}/status/stop");
-        let mut stop_req = client.post(&stop_url);
-        if let Some(auth) = self.auth_header() {
-            stop_req = stop_req.header("Authorization", auth);
-        }
-        let _ = stop_req.send().await;
-
-        let del_url = format!("{base}/nodes/{node}/{vm_type}/{vmid}");
-        let mut del_req = client.delete(&del_url);
-        if let Some(auth) = self.auth_header() {
-            del_req = del_req.header("Authorization", auth);
-        }
-        let resp = del_req
-            .send()
-            .await
-            .map_err(|e| DriverError::Http(format!("proxmox destroy: {e}")))?;
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(DriverError::Http(format!("proxmox destroy failed: {body}")));
-        }
-        Ok(())
+        self.destroy_against_base(
+            &client,
+            &base,
+            env,
+            PROXMOX_TASK_POLL_INITIAL_BACKOFF,
+            PROXMOX_TASK_POLL_MAX_BACKOFF,
+            PROXMOX_STOP_POLL_TIMEOUT,
+        )
+        .await
     }
 
     async fn status(&self, env: &ComputeEnvironment) -> DriverResult<EnvironmentStatus> {
@@ -1110,5 +1316,193 @@ mod tests {
         assert!(err.to_string().contains("start failed"));
         assert_eq!(deleted_on_start_err.load(Ordering::SeqCst), 1);
         h3.abort();
+    }
+
+    #[tokio::test]
+    async fn proxmox_timeout_aborts_task_reports_orphan_on_cleanup_failure_and_destroy_polls_stop_upid() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::AtomicBool;
+
+        let drv = sample_driver();
+        let plain_client = reqwest::Client::new();
+        let req1 = ProvisionRequest {
+            env_id: "env-timeout".into(),
+            tenant_id: "alice".into(),
+            name: "vm-timeout".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: None,
+            config: json!({}),
+            is_admin: false,
+        };
+
+        // 1. Clone timeout -> DELETE /nodes/pve1/tasks/{upid}, wait until stopped, then cleanup DELETE VM.
+        //    When cleanup DELETE returns 500 (still locked), driver returns DriverError::OrphanPending!
+        let aborted = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let aborted_c = aborted.clone();
+        let events_c = events.clone();
+
+        let (base1, h1) = spawn_mock_pve(move |method, target| {
+            events_c.lock().unwrap().push(format!("{method} {target}"));
+            if method == "POST" && target == "/api2/json/pools" {
+                return (200, r#"{"data":null}"#.into());
+            }
+            if method == "GET" && target == "/api2/json/cluster/nextid" {
+                return (200, r#"{"data":"3400"}"#.into());
+            }
+            if method == "POST" && target.ends_with("/clone") {
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmclone:3400:root@pam:"}"#.into());
+            }
+            if method == "DELETE" && target.contains("/tasks/") && !target.ends_with("/status") {
+                aborted_c.store(true, Ordering::SeqCst);
+                return (200, r#"{"data":null}"#.into());
+            }
+            if method == "GET" && target.contains("/tasks/") && target.ends_with("/status") {
+                if aborted_c.load(Ordering::SeqCst) {
+                    return (
+                        200,
+                        r#"{"data":{"status":"stopped","exitstatus":"TASK ERROR: received interrupt"}}"#
+                            .into(),
+                    );
+                }
+                return (200, r#"{"data":{"status":"running"}}"#.into());
+            }
+            if method == "DELETE"
+                && target == "/api2/json/nodes/pve1/qemu/3400?purge=1&destroy-unreferenced-disks=1"
+            {
+                return (500, r#"{"data":"VM 3400 is locked (clone)"}"#.into());
+            }
+            (404, r#"{"data":null}"#.into())
+        })
+        .await;
+
+        let err = drv
+            .provision_against_base(
+                &plain_client,
+                &base1,
+                &req1,
+                Duration::from_millis(10),
+                Duration::from_millis(15),
+                Duration::from_millis(40),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            DriverError::OrphanPending {
+                message,
+                endpoint,
+                resource_pool,
+                metadata,
+            } => {
+                assert!(message.contains("timed out"), "unexpected message: {message}");
+                assert!(message.contains("orphan cleanup failed"), "unexpected message: {message}");
+                assert_eq!(endpoint.as_deref(), Some("pve://pve1/qemu/3400"));
+                assert_eq!(
+                    resource_pool.as_deref(),
+                    Some(tenant_pool_name("ae-tenant", "alice").as_str())
+                );
+                assert_eq!(metadata.get("vmid").and_then(|v| v.as_u64()), Some(3400));
+            }
+            other => panic!("expected DriverError::OrphanPending, got {other:?}"),
+        }
+
+        let log = events.lock().unwrap().clone();
+        let abort_idx = log
+            .iter()
+            .position(|e| e.starts_with("DELETE ") && e.contains("/tasks/") && !e.ends_with("/status"))
+            .expect("expected DELETE /tasks/{upid} abort request");
+        let post_abort_poll_idx = log
+            .iter()
+            .rposition(|e| e.starts_with("GET ") && e.contains("/tasks/") && e.ends_with("/status"))
+            .expect("expected post-abort task status poll");
+        let cleanup_idx = log
+            .iter()
+            .position(|e| {
+                e == "DELETE /api2/json/nodes/pve1/qemu/3400?purge=1&destroy-unreferenced-disks=1"
+            })
+            .expect("expected VM cleanup DELETE request");
+        assert!(abort_idx < post_abort_poll_idx);
+        assert!(post_abort_poll_idx < cleanup_idx);
+        h1.abort();
+
+        // 2. ProxmoxDriver::destroy polls returned stop UPID until stopped/OK BEFORE sending DELETE VM
+        let destroy_events = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let stop_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let destroy_events_c = destroy_events.clone();
+        let stop_polls_c = stop_polls.clone();
+        let expected_pool = tenant_pool_name("ae-tenant", "alice");
+        let expected_pool_c = expected_pool.clone();
+
+        let (base2, h2) = spawn_mock_pve(move |method, target| {
+            destroy_events_c.lock().unwrap().push(format!("{method} {target}"));
+            if method == "GET" && target == format!("/api2/json/pools/{expected_pool_c}") {
+                return (
+                    200,
+                    r#"{"data":{"members":[{"vmid":3400,"node":"pve1","type":"qemu"}]}}"#.into(),
+                );
+            }
+            if method == "POST" && target == "/api2/json/nodes/pve1/qemu/3400/status/stop" {
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmstop:3400:root@pam:"}"#.into());
+            }
+            if method == "GET" && target.contains("/tasks/") && target.ends_with("/status") {
+                let n = stop_polls_c.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    return (200, r#"{"data":{"status":"running"}}"#.into());
+                }
+                return (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into());
+            }
+            if method == "DELETE" && target == "/api2/json/nodes/pve1/qemu/3400" {
+                return (200, r#"{"data":"UPID:del"}"#.into());
+            }
+            (404, r#"{"data":null}"#.into())
+        })
+        .await;
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("node".into(), json!("pve1"));
+        metadata.insert("vm_type".into(), json!("qemu"));
+        metadata.insert("vmid".into(), json!(3400));
+        let env = ComputeEnvironment {
+            id: "env-destroy".into(),
+            tenant_id: "alice".into(),
+            name: "vm-destroy".into(),
+            driver: DriverKind::Proxmox,
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            status: EnvironmentStatus::Running,
+            endpoint: Some("pve://pve1/qemu/3400".into()),
+            resource_pool: Some(expected_pool),
+            metadata,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        drv.destroy_against_base(
+            &plain_client,
+            &base2,
+            &env,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        let dlog = destroy_events.lock().unwrap().clone();
+        let stop_idx = dlog
+            .iter()
+            .position(|e| e == "POST /api2/json/nodes/pve1/qemu/3400/status/stop")
+            .expect("expected stop POST");
+        let last_poll_idx = dlog
+            .iter()
+            .rposition(|e| e.starts_with("GET ") && e.contains("/tasks/") && e.ends_with("/status"))
+            .expect("expected stop UPID poll");
+        let delete_idx = dlog
+            .iter()
+            .position(|e| e == "DELETE /api2/json/nodes/pve1/qemu/3400")
+            .expect("expected VM DELETE");
+        assert!(stop_idx < last_poll_idx);
+        assert!(last_poll_idx < delete_idx);
+        assert_eq!(stop_polls.load(Ordering::SeqCst), 3);
+        h2.abort();
     }
 }

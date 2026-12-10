@@ -1,11 +1,15 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use metrodeck_infra_drivers::tenant_pool_name;
+use metrodeck_infra_drivers::{
+    ComputeDriver, DriverError, DriverResult, ProvisionRequest, tenant_pool_name,
+};
 use metrodeck_infra_protocol::{
     CloudVmDriverConfig, ComputeEnvironment, DigitalOceanDriverConfig, DockerDriverConfig,
-    HostTelemetrySnapshot, InfraAuthConfig, InfraAuthMode, InfraConfig, InfraInfo, InfraKind,
-    InfraOidcConfig, InfraSession, LocalDriverConfig, MonitoringConfig, PowerActionResult,
-    ProxmoxDriverConfig, UpdateResponse,
+    DriverKind, EnvironmentStatus, HostTelemetrySnapshot, InfraAuthConfig, InfraAuthMode,
+    InfraConfig, InfraInfo, InfraKind, InfraOidcConfig, InfraSession, LocalDriverConfig,
+    MonitoringConfig, PowerActionResult, ProxmoxDriverConfig, UpdateResponse,
 };
 use metrodeck_infra_server::auth::{JwtClaims, sign_hs256_jwt};
 use metrodeck_infra_server::config::load_config;
@@ -30,7 +34,10 @@ async fn send_json(
     bearer: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:8430");
     if let Some(tok) = bearer {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
     }
@@ -512,6 +519,7 @@ async fn cors_restricts_origins_and_default_bind_is_loopback() {
         let req = Request::builder()
             .method(Method::GET)
             .uri("/health")
+            .header(header::HOST, "127.0.0.1:8430")
             .header(header::ORIGIN, allowed)
             .body(Body::empty())
             .unwrap();
@@ -536,6 +544,7 @@ async fn cors_restricts_origins_and_default_bind_is_loopback() {
         let req = Request::builder()
             .method(Method::GET)
             .uri("/health")
+            .header(header::HOST, "127.0.0.1:8430")
             .header(header::ORIGIN, disallowed)
             .body(Body::empty())
             .unwrap();
@@ -563,6 +572,7 @@ async fn cors_restricts_origins_and_default_bind_is_loopback() {
     let stale_req = Request::builder()
         .method(Method::GET)
         .uri("/health")
+        .header(header::HOST, "127.0.0.1:8430")
         .header(header::ORIGIN, "https://infra.example.org")
         .body(Body::empty())
         .unwrap();
@@ -579,6 +589,7 @@ async fn cors_restricts_origins_and_default_bind_is_loopback() {
     let no_origin_req = Request::builder()
         .method(Method::GET)
         .uri("/health")
+        .header(header::HOST, "127.0.0.1:8430")
         .body(Body::empty())
         .unwrap();
     let no_origin_resp = app.clone().oneshot(no_origin_req).await.unwrap();
@@ -602,6 +613,7 @@ async fn disabled_mode_blocks_cross_origin_and_cross_site_mutations() {
         let req = Request::builder()
             .method(Method::POST)
             .uri("/infra/v1/environments")
+            .header(header::HOST, "127.0.0.1:8430")
             .header(header::ORIGIN, evil_origin)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(json!({ "name": "driveby" }).to_string()))
@@ -618,6 +630,7 @@ async fn disabled_mode_blocks_cross_origin_and_cross_site_mutations() {
     let csrf_req = Request::builder()
         .method(Method::POST)
         .uri("/infra/v1/environments")
+        .header(header::HOST, "127.0.0.1:8430")
         .header("sec-fetch-site", "cross-site")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "name": "csrf-driveby" }).to_string()))
@@ -629,6 +642,7 @@ async fn disabled_mode_blocks_cross_origin_and_cross_site_mutations() {
     let tauri_req = Request::builder()
         .method(Method::POST)
         .uri("/infra/v1/environments")
+        .header(header::HOST, "127.0.0.1:8430")
         .header(header::ORIGIN, "tauri://localhost")
         .header("sec-fetch-site", "cross-site")
         .header(header::CONTENT_TYPE, "application/json")
@@ -1123,6 +1137,7 @@ async fn sse_filters_admin_events_and_closes_when_jwt_expires() {
     let req = Request::builder()
         .method(Method::GET)
         .uri("/infra/v1/events")
+        .header(header::HOST, "127.0.0.1:8430")
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .body(Body::empty())
         .unwrap();
@@ -1207,6 +1222,17 @@ async fn host_header_validation_blocks_dns_rebinding_and_allows_loopback_and_pub
         .unwrap();
     assert_eq!(
         app.clone().oneshot(dup_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // INFRA-R4-L1: Missing Host header AND missing URI authority MUST fail closed with 403
+    let missing_host_req = Request::builder()
+        .method(Method::GET)
+        .uri("/health")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(missing_host_req).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
 
@@ -1353,6 +1379,7 @@ async fn sse_terminates_on_config_update_and_enforces_per_tenant_stream_cap() {
         let req = Request::builder()
             .method(Method::GET)
             .uri("/infra/v1/events")
+            .header(header::HOST, "127.0.0.1:8430")
             .header(header::AUTHORIZATION, "Bearer initial-pair-token")
             .body(Body::empty())
             .unwrap();
@@ -1365,6 +1392,7 @@ async fn sse_terminates_on_config_update_and_enforces_per_tenant_stream_cap() {
     let req9 = Request::builder()
         .method(Method::GET)
         .uri("/infra/v1/events")
+        .header(header::HOST, "127.0.0.1:8430")
         .header(header::AUTHORIZATION, "Bearer initial-pair-token")
         .body(Body::empty())
         .unwrap();
@@ -1377,6 +1405,7 @@ async fn sse_terminates_on_config_update_and_enforces_per_tenant_stream_cap() {
     let req_again = Request::builder()
         .method(Method::GET)
         .uri("/infra/v1/events")
+        .header(header::HOST, "127.0.0.1:8430")
         .header(header::AUTHORIZATION, "Bearer initial-pair-token")
         .body(Body::empty())
         .unwrap();
@@ -1458,4 +1487,160 @@ async fn put_config_none_clears_hs256_secret_while_redacted_preserves_it() {
 
     let disk_cfg = load_config(&cfg_path).unwrap();
     assert_eq!(disk_cfg.auth.oidc.as_ref().unwrap().hs256_secret, None);
+
+    // INFRA-R4-L1: Invalid bind string (non-SocketAddr) MUST be rejected with 400
+    let mut invalid_bind = cleared.clone();
+    invalid_bind.bind = "not-a-socket-addr".into();
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("admin-pair-token"),
+        Some(serde_json::to_value(&invalid_bind).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // INFRA-R4-L1: Setting pairing_token = None MUST clear pairing_token (only Some("[REDACTED]") preserves it)
+    let mut cleared_pair = cleared.clone();
+    cleared_pair.auth.pairing_token = None;
+    let (st, put_val2) = send_json(
+        &app,
+        Method::PUT,
+        "/infra/v1/config",
+        Some("admin-pair-token"),
+        Some(serde_json::to_value(&cleared_pair).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let put_cfg2: InfraConfig = serde_json::from_value(put_val2).unwrap();
+    assert_eq!(put_cfg2.auth.pairing_token, None);
+
+    let disk_cfg2 = load_config(&cfg_path).unwrap();
+    assert_eq!(disk_cfg2.auth.pairing_token, None);
+}
+
+struct OrphanPendingDriver;
+
+#[async_trait::async_trait]
+impl ComputeDriver for OrphanPendingDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::Proxmox
+    }
+
+    async fn provision(&self, req: &ProvisionRequest) -> DriverResult<ComputeEnvironment> {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("node".into(), json!("pve1"));
+        metadata.insert("vm_type".into(), json!("qemu"));
+        metadata.insert("vmid".into(), json!(3999));
+        Err(DriverError::OrphanPending {
+            message: "clone timed out; VM 3999 locked".into(),
+            endpoint: Some("pve://pve1/qemu/3999".into()),
+            resource_pool: Some(tenant_pool_name("ae-tenant", &req.tenant_id)),
+            metadata,
+        })
+    }
+
+    async fn start(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
+        Ok(env.clone())
+    }
+
+    async fn stop(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
+        Ok(env.clone())
+    }
+
+    async fn destroy(&self, _env: &ComputeEnvironment) -> DriverResult<()> {
+        Ok(())
+    }
+
+    async fn status(&self, _env: &ComputeEnvironment) -> DriverResult<EnvironmentStatus> {
+        Ok(EnvironmentStatus::Error)
+    }
+}
+
+#[tokio::test]
+async fn orphan_pending_provision_failure_retains_error_entry_and_counts_against_tenant_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "orphan-quota-secret-32-bytes-long";
+    let issuer = "https://auth.orphan.local";
+
+    let mut cfg = InfraConfig::default();
+    cfg.provisioner.default_driver = DriverKind::Proxmox;
+    cfg.provisioner.max_envs_per_tenant = 1;
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::Oidc,
+        pairing_token: None,
+        pairing_token_env: None,
+        oidc: Some(InfraOidcConfig {
+            issuer_url: issuer.into(),
+            client_id: "orphan-client".into(),
+            allowed_subjects: vec!["tenant-orphan".into()],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        }),
+    };
+
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    state
+        .drivers
+        .write()
+        .await
+        .register(Arc::new(OrphanPendingDriver));
+    let app = build_router(state.clone());
+
+    let tok = sign_hs256_jwt(
+        &JwtClaims {
+            sub: "tenant-orphan".into(),
+            iss: Some(issuer.into()),
+            aud: Some(json!("orphan-client")),
+            exp: Some(future_exp()),
+            nbf: None,
+            email: None,
+            email_verified: None,
+            groups: vec![],
+            roles: vec![],
+        },
+        secret,
+    );
+
+    // 1st provision fails with OrphanPending -> 500, and retains an Error entry in state.environments!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/environments",
+        Some(&tok),
+        Some(json!({ "name": "orphan-vm-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let (st, list_val) = send_json(&app, Method::GET, "/infra/v1/environments", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let envs: Vec<ComputeEnvironment> = serde_json::from_value(list_val).unwrap();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(envs[0].status, EnvironmentStatus::Error);
+    assert_eq!(envs[0].endpoint.as_deref(), Some("pve://pve1/qemu/3999"));
+
+    // 2nd provision MUST hit 429 Too Many Requests because the Error entry still counts against quota=1!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/environments",
+        Some(&tok),
+        Some(json!({ "name": "orphan-vm-2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // Deleting the Error entry cleans up and frees the quota slot.
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/infra/v1/environments/{}", envs[0].id),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(state.environments.read().await.is_empty());
 }

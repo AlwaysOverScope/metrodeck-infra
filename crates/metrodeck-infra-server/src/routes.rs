@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metrodeck_infra_drivers::{
-    DriverRegistry, ProvisionRequest, validate_digitalocean_api_url, validate_dns_label,
-    validate_docker_runtime, validate_https_url_ssrf, validate_loopback_http_url,
-    validate_proxmox_node, validate_proxmox_vm_type, validate_proxmox_vmid, validate_ssh_target,
-    validate_systemd_unit,
+    DriverError, DriverRegistry, ProvisionRequest, validate_digitalocean_api_url,
+    validate_dns_label, validate_docker_runtime, validate_https_url_ssrf,
+    validate_loopback_http_url, validate_proxmox_node, validate_proxmox_vm_type,
+    validate_proxmox_vmid, validate_ssh_target, validate_systemd_unit,
 };
 use metrodeck_infra_protocol::{
     ComputeEnvironment, CreateEnvironmentRequest, CreateSessionRequest, EnvironmentStatus,
@@ -43,6 +43,7 @@ use crate::updater::{validate_github_repo, validate_https_url};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REDACTED_SECRET: &str = "[REDACTED]";
 const ENDPOINTS_CACHE_TTL: Duration = Duration::from_secs(60);
+const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_SESSIONS_PER_TENANT: usize = 32;
 const MAX_SSE_STREAMS_PER_TENANT: usize = 8;
 const MAX_SESSION_NAME_BYTES: usize = 256;
@@ -330,6 +331,9 @@ async fn host_validation_middleware(
                 ))
                 .into_response();
             }
+        } else {
+            // INFRA-R4-L1: Fail closed when host enforcement is active and neither Host nor authority is present.
+            return ApiError::forbidden("forbidden: missing Host header").into_response();
         }
     }
 
@@ -416,13 +420,7 @@ async fn get_cached_endpoints(
         }
     }
 
-    let bind_owned = bind.to_string();
-    let pub_owned = public_url.map(String::from);
-    let endpoints = tokio::task::spawn_blocking(move || {
-        detect_infra_endpoints(&bind_owned, pub_owned.as_deref())
-    })
-    .await
-    .unwrap_or_default();
+    let endpoints = detect_infra_endpoints(bind, public_url).await;
 
     *state.endpoints_cache.write().await = Some(CachedEndpoints {
         fetched_at: Instant::now(),
@@ -527,7 +525,18 @@ async fn info(State(state): State<InfraAppState>, parts: Parts) -> Json<InfraInf
     })
 }
 
-fn detect_infra_endpoints(
+async fn run_endpoint_probe_command(program: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(ENDPOINT_PROBE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn detect_infra_endpoints(
     bind: &str,
     public_url: Option<&str>,
 ) -> Vec<metrodeck_infra_protocol::InfraEndpointCandidate> {
@@ -536,10 +545,7 @@ fn detect_infra_endpoints(
     let mut seen = std::collections::HashSet::new();
 
     // 1. Tailscale MagicDNS & 100.x Tailnet IP (zero open ports)
-    if let Ok(output) = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-    {
+    if let Some(output) = run_endpoint_probe_command("tailscale", &["status", "--json"]).await {
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                 if let Some(dns) = val
@@ -576,7 +582,7 @@ fn detect_infra_endpoints(
     }
 
     // 2. LAN IPv4 addresses
-    if let Ok(output) = std::process::Command::new("hostname").arg("-I").output() {
+    if let Some(output) = run_endpoint_probe_command("hostname", &["-I"]).await {
         if output.status.success() {
             for tok in String::from_utf8_lossy(&output.stdout).split_whitespace() {
                 if tok.contains(':') || tok.starts_with("127.") {
@@ -825,6 +831,12 @@ fn validate_config(cfg: &InfraConfig) -> Result<(), String> {
     if cfg.bind.trim().is_empty() {
         return Err("bind must not be empty".into());
     }
+    if cfg.bind.trim().parse::<SocketAddr>().is_err() {
+        return Err(format!(
+            "bind '{}' must be a valid SocketAddr (e.g. 127.0.0.1:8430 or [::1]:8430)",
+            cfg.bind.trim()
+        ));
+    }
     if cfg.auth.mode == InfraAuthMode::Disabled && !is_loopback_bind(&cfg.bind) {
         return Err(format!(
             "cannot set bind '{}' while auth.mode is disabled; use loopback bind or enable pairing_token/oidc",
@@ -1035,12 +1047,9 @@ async fn put_config(
     let _config_guard = state.config_write_lock.lock().await;
     let existing = state.config.read().await.clone();
 
-    // Preserve pairing_token when incoming value is "[REDACTED]" or omitted while auth mode is unchanged.
-    let preserve_pairing = new_cfg.auth.pairing_token.as_deref() == Some(REDACTED_SECRET)
-        || (new_cfg.auth.pairing_token.is_none()
-            && new_cfg.auth.mode == existing.auth.mode
-            && new_cfg.auth.pairing_token_env == existing.auth.pairing_token_env);
-    if preserve_pairing {
+    // INFRA-R4-L1: Only preserve pairing_token when incoming value is explicitly Some("[REDACTED]"),
+    // so passing None cleanly clears the stored pairing_token.
+    if new_cfg.auth.pairing_token.as_deref() == Some(REDACTED_SECRET) {
         new_cfg.auth.pairing_token = existing.auth.pairing_token.clone();
     }
 
@@ -1351,6 +1360,25 @@ async fn create_environment(
         .await
     {
         Ok(env) => env,
+        Err(DriverError::OrphanPending {
+            message,
+            endpoint,
+            resource_pool,
+            metadata,
+        }) => {
+            // INFRA-R4-M1: Retain an Error entry in state.environments so a potentially
+            // orphaned remote VM continues counting against tenant quota until cleaned up.
+            if let Some(entry) = state.environments.write().await.get_mut(&env_id) {
+                entry.status = EnvironmentStatus::Error;
+                entry.endpoint = endpoint;
+                entry.resource_pool = resource_pool;
+                entry.metadata = metadata;
+                entry.updated_at = Utc::now();
+            }
+            return Err(ApiError::internal(format!(
+                "provision failed with pending orphan cleanup (environment '{env_id}' retained in Error state): {message}"
+            )));
+        }
         Err(e) => {
             // Roll back reserved placeholder on failure.
             state.environments.write().await.remove(&env_id);
