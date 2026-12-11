@@ -1644,3 +1644,198 @@ async fn orphan_pending_provision_failure_retains_error_entry_and_counts_against
     assert_eq!(st, StatusCode::OK);
     assert!(state.environments.read().await.is_empty());
 }
+
+struct ControlledDestroyDriver {
+    destroy_calls: Arc<std::sync::atomic::AtomicUsize>,
+    destroy_started: Arc<tokio::sync::Notify>,
+    allow_finish: Arc<tokio::sync::Notify>,
+    block_destroy: Arc<std::sync::atomic::AtomicBool>,
+    fail_destroy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ComputeDriver for ControlledDestroyDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::Proxmox
+    }
+
+    async fn provision(&self, req: &ProvisionRequest) -> DriverResult<ComputeEnvironment> {
+        let now = chrono::Utc::now();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("node".into(), json!("pve1"));
+        metadata.insert("vm_type".into(), json!("qemu"));
+        metadata.insert("vmid".into(), json!(3600));
+        Ok(ComputeEnvironment {
+            id: req.env_id.clone(),
+            tenant_id: req.tenant_id.clone(),
+            name: req.name.clone(),
+            driver: DriverKind::Proxmox,
+            allocation_mode: req.allocation_mode,
+            status: EnvironmentStatus::Running,
+            endpoint: Some("pve://pve1/qemu/3600".into()),
+            resource_pool: Some(tenant_pool_name("ae-tenant", &req.tenant_id)),
+            metadata,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    async fn start(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
+        Ok(env.clone())
+    }
+
+    async fn stop(&self, env: &ComputeEnvironment) -> DriverResult<ComputeEnvironment> {
+        Ok(env.clone())
+    }
+
+    async fn destroy(&self, _env: &ComputeEnvironment) -> DriverResult<()> {
+        self.destroy_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.block_destroy.load(std::sync::atomic::Ordering::SeqCst) {
+            self.destroy_started.notify_one();
+            self.allow_finish.notified().await;
+        }
+        if self.fail_destroy.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DriverError::Http("transient destroy failure".into()));
+        }
+        Ok(())
+    }
+
+    async fn status(&self, _env: &ComputeEnvironment) -> DriverResult<EnvironmentStatus> {
+        Ok(EnvironmentStatus::Running)
+    }
+}
+
+#[tokio::test]
+async fn concurrent_delete_environment_returns_conflict_and_destroys_once() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "concurrent-delete-secret-32-bytes";
+    let issuer = "https://auth.delrace.local";
+
+    let mut cfg = InfraConfig::default();
+    cfg.provisioner.default_driver = DriverKind::Proxmox;
+    cfg.provisioner.max_envs_per_tenant = 4;
+    cfg.auth = InfraAuthConfig {
+        mode: InfraAuthMode::Oidc,
+        pairing_token: None,
+        pairing_token_env: None,
+        oidc: Some(InfraOidcConfig {
+            issuer_url: issuer.into(),
+            client_id: "delrace-client".into(),
+            allowed_subjects: vec!["tenant-alice".into()],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        }),
+    };
+
+    let destroy_calls = Arc::new(AtomicUsize::new(0));
+    let destroy_started = Arc::new(tokio::sync::Notify::new());
+    let allow_finish = Arc::new(tokio::sync::Notify::new());
+    let block_destroy = Arc::new(AtomicBool::new(true));
+    let fail_destroy = Arc::new(AtomicBool::new(false));
+
+    let driver = Arc::new(ControlledDestroyDriver {
+        destroy_calls: destroy_calls.clone(),
+        destroy_started: destroy_started.clone(),
+        allow_finish: allow_finish.clone(),
+        block_destroy: block_destroy.clone(),
+        fail_destroy: fail_destroy.clone(),
+    });
+
+    let state = InfraAppState::new(cfg, dir.path().join("config.toml"));
+    state.drivers.write().await.register(driver);
+    let app = build_router(state.clone());
+
+    let tok = sign_hs256_jwt(
+        &JwtClaims {
+            sub: "tenant-alice".into(),
+            iss: Some(issuer.into()),
+            aud: Some(json!("delrace-client")),
+            exp: Some(future_exp()),
+            nbf: None,
+            email: None,
+            email_verified: None,
+            groups: vec![],
+            roles: vec![],
+        },
+        secret,
+    );
+
+    // Provision an environment to delete.
+    let (st, created_val) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/environments",
+        Some(&tok),
+        Some(json!({ "name": "alice-vm-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let env: ComputeEnvironment = serde_json::from_value(created_val).unwrap();
+    let del_path = format!("/infra/v1/environments/{}", env.id);
+
+    // Start first DELETE which blocks inside driver.destroy().
+    let app1 = app.clone();
+    let tok1 = tok.clone();
+    let del_path1 = del_path.clone();
+    let started_fut = destroy_started.notified();
+    let first_delete = tokio::spawn(async move {
+        send_json(&app1, Method::DELETE, &del_path1, Some(&tok1), None).await
+    });
+    started_fut.await;
+
+    // Duplicate concurrent DELETE while first destroy is in-flight MUST return 409 Conflict
+    // and MUST NOT invoke driver.destroy() a second time.
+    let (dup_status, _) = send_json(&app, Method::DELETE, &del_path, Some(&tok), None).await;
+    assert_eq!(dup_status, StatusCode::CONFLICT);
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+
+    // Spawning a session in an environment currently being deleted also returns 409 Conflict.
+    let (sess_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/sessions",
+        Some(&tok),
+        Some(json!({ "name": "late-session", "environment_id": env.id })),
+    )
+    .await;
+    assert_eq!(sess_status, StatusCode::CONFLICT);
+
+    // Release the first DELETE -> succeeds with 200 OK and driver.destroy() was called only once.
+    allow_finish.notify_one();
+    let (first_status, _) = first_delete.await.unwrap();
+    assert_eq!(first_status, StatusCode::OK);
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(state.environments.read().await.is_empty());
+
+    // Any subsequent DELETE after completion returns 404 Not Found without calling destroy.
+    let (after_status, _) = send_json(&app, Method::DELETE, &del_path, Some(&tok), None).await;
+    assert_eq!(after_status, StatusCode::NOT_FOUND);
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+
+    // If driver.destroy() fails, the in-flight deletion marker MUST be cleaned up so a retry succeeds.
+    block_destroy.store(false, Ordering::SeqCst);
+    fail_destroy.store(true, Ordering::SeqCst);
+    let (st2, created2) = send_json(
+        &app,
+        Method::POST,
+        "/infra/v1/environments",
+        Some(&tok),
+        Some(json!({ "name": "alice-vm-2" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED);
+    let env2: ComputeEnvironment = serde_json::from_value(created2).unwrap();
+    let del_path2 = format!("/infra/v1/environments/{}", env2.id);
+
+    let (fail_st, _) = send_json(&app, Method::DELETE, &del_path2, Some(&tok), None).await;
+    assert_eq!(fail_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(state.environments.read().await.contains_key(&env2.id));
+
+    fail_destroy.store(false, Ordering::SeqCst);
+    let (retry_st, _) = send_json(&app, Method::DELETE, &del_path2, Some(&tok), None).await;
+    assert_eq!(retry_st, StatusCode::OK);
+    assert!(!state.environments.read().await.contains_key(&env2.id));
+}

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -1401,35 +1401,71 @@ async fn create_environment(
     Ok((StatusCode::CREATED, Json(env)))
 }
 
+struct EnvDeletionGuard {
+    deleting: Arc<StdMutex<HashSet<String>>>,
+    env_id: String,
+}
+
+impl Drop for EnvDeletionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.deleting.lock() {
+            set.remove(&self.env_id);
+        }
+    }
+}
+
 async fn delete_environment(
     State(state): State<InfraAppState>,
     AuthenticatedTenant(ctx): AuthenticatedTenant,
     Path(env_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let existing = {
-        let envs = state.environments.read().await;
-        envs.get(&env_id).cloned()
-    }
-    .ok_or_else(|| ApiError::not_found(format!("environment '{env_id}' not found")))?;
+    // INF-R6-M1: Atomically validate ownership and claim deletion under
+    // `state.environments.write().await` so concurrent DELETE requests for the
+    // same `env_id` cannot invoke `driver.destroy()` more than once.
+    let (existing, _delete_guard) = {
+        let envs = state.environments.write().await;
+        let existing = envs
+            .get(&env_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("environment '{env_id}' not found")))?;
 
-    // Strict tenant isolation in OIDC mode: Tenant A cannot delete Tenant B's environment!
-    if ctx.auth_mode == InfraAuthMode::Oidc
-        && !ctx.is_admin
-        && existing.tenant_id != ctx.tenant_id
-    {
-        return Err(ApiError::forbidden(
-            "forbidden: cannot delete environment owned by another tenant",
-        ));
-    }
+        // Strict tenant isolation in OIDC mode: Tenant A cannot delete Tenant B's environment!
+        if ctx.auth_mode == InfraAuthMode::Oidc
+            && !ctx.is_admin
+            && existing.tenant_id != ctx.tenant_id
+        {
+            return Err(ApiError::forbidden(
+                "forbidden: cannot delete environment owned by another tenant",
+            ));
+        }
 
-    if existing.status == EnvironmentStatus::Provisioning && existing.endpoint.is_none() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "environment is currently provisioning; retry once ready",
-        ));
-    }
+        if existing.status == EnvironmentStatus::Provisioning && existing.endpoint.is_none() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "environment is currently provisioning; retry once ready",
+            ));
+        }
 
-    if let Ok(driver) = state.drivers.read().await.get(existing.driver) {
+        let mut deleting = state
+            .deleting_envs
+            .lock()
+            .map_err(|_| ApiError::internal("environment deletion tracker lock poisoned"))?;
+        if !deleting.insert(env_id.clone()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "environment is already being deleted",
+            ));
+        }
+
+        let guard = EnvDeletionGuard {
+            deleting: state.deleting_envs.clone(),
+            env_id: env_id.clone(),
+        };
+        (existing, guard)
+    };
+
+    let driver = { state.drivers.read().await.get(existing.driver).ok() };
+    if let Some(driver) = driver {
         driver
             .destroy(&existing)
             .await
@@ -1437,6 +1473,7 @@ async fn delete_environment(
     }
 
     state.environments.write().await.remove(&env_id);
+    drop(_delete_guard);
     // Clean up sessions associated with this environment.
     state
         .sessions
@@ -1503,6 +1540,17 @@ async fn create_session(
         if ctx.auth_mode == InfraAuthMode::Oidc && !ctx.is_admin && env.tenant_id != ctx.tenant_id {
             return Err(ApiError::forbidden(
                 "forbidden: cannot spawn session in another tenant's environment",
+            ));
+        }
+        if state
+            .deleting_envs
+            .lock()
+            .map_err(|_| ApiError::internal("environment deletion tracker lock poisoned"))?
+            .contains(&eid)
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "environment is currently being deleted",
             ));
         }
         eid

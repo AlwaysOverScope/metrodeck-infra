@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -42,6 +42,7 @@ pub struct InfraAppState {
     pub bound_addr: Option<SocketAddr>,
     pub drivers: Arc<RwLock<DriverRegistry>>,
     pub environments: Arc<RwLock<BTreeMap<String, ComputeEnvironment>>>,
+    pub deleting_envs: Arc<StdMutex<HashSet<String>>>,
     pub sessions: Arc<RwLock<BTreeMap<String, InfraSession>>>,
     pub telemetry: Arc<TelemetryCollector>,
     pub latest_telemetry: Arc<RwLock<Option<CachedTelemetry>>>,
@@ -67,6 +68,7 @@ impl InfraAppState {
             bound_addr: None,
             drivers: Arc::new(RwLock::new(drivers)),
             environments: Arc::new(RwLock::new(BTreeMap::new())),
+            deleting_envs: Arc::new(StdMutex::new(HashSet::new())),
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
             telemetry: Arc::new(TelemetryCollector::new()),
             latest_telemetry: Arc::new(RwLock::new(None)),
