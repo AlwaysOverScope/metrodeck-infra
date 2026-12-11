@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,7 @@ pub struct ProxmoxDriver {
     config: ProxmoxDriverConfig,
     next_vmid: AtomicU64,
     provision_lock: Mutex<()>,
+    vmid_locks: StdMutex<HashMap<u64, Weak<Mutex<()>>>>,
 }
 
 impl ProxmoxDriver {
@@ -53,7 +54,25 @@ impl ProxmoxDriver {
             config,
             next_vmid: AtomicU64::new(start),
             provision_lock: Mutex::new(()),
+            vmid_locks: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// Return the per-VMID async mutex used to coordinate destructive lifecycle
+    /// operations (`destroy_against_base`) and VMID allocation/cloning
+    /// (`provision_against_base`) so a recycled VMID can never race across tenants.
+    fn vmid_lock(&self, vmid: u64) -> Arc<Mutex<()>> {
+        let mut map = self
+            .vmid_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&vmid).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(vmid, Arc::downgrade(&lock));
+        lock
     }
 
     fn build_client(&self) -> DriverResult<reqwest::Client> {
@@ -655,14 +674,17 @@ impl ProxmoxDriver {
 
         self.ensure_tenant_pool(client, base, &pool).await?;
 
-        // INFRA-R3-H2: Serialize VMID allocation + clone submission so concurrent provisions
-        // cannot allocate the same /cluster/nextid and collide on Proxmox.
-        let (vmid, clone_upid) = {
+        // INFRA-R3-H2 + INF-R6-M1: Serialize VMID allocation + clone submission so concurrent
+        // provisions cannot allocate the same /cluster/nextid and collide on Proxmox, and hold
+        // the per-VMID lock across allocation -> clone -> poll -> start/cleanup so a recycled
+        // VMID can never race with an in-flight destroy.
+        let (vmid, clone_upid, _vmid_guard) = {
             let _guard = self.provision_lock.lock().await;
             let vmid = match explicit_vmid {
                 Some(id) => id,
                 None => self.allocate_next_vmid(client, base).await?,
             };
+            let vmid_guard = self.vmid_lock(vmid).lock_owned().await;
 
             let clone_upid = if let Some(tpl) = template_vmid {
                 let clone_url = format!("{base}/nodes/{node}/{vm_type}/{tpl}/clone");
@@ -697,7 +719,7 @@ impl ProxmoxDriver {
             } else {
                 None
             };
-            (vmid, clone_upid)
+            (vmid, clone_upid, vmid_guard)
         };
 
         let cloned = template_vmid.is_some();
@@ -862,6 +884,12 @@ impl ProxmoxDriver {
                 )));
             }
         }
+
+        // INF-R6-M1: Hold the per-VMID lock across verify -> stop -> re-verify -> delete so
+        // concurrent destroys or VMID recycling via provision_against_base cannot interleave
+        // across tenants.
+        let _vmid_guard = self.vmid_lock(vmid).lock_owned().await;
+
         self.verify_vm_in_tenant_pool(client, base, &expected_pool, &node, &vm_type, vmid)
             .await?;
 
@@ -912,6 +940,12 @@ impl ProxmoxDriver {
                 )));
             }
         }
+
+        // INF-R6-M1: Re-verify tenant pool membership immediately before issuing the
+        // destructive DELETE call to close any TOCTOU window if the VMID was reassigned
+        // to another tenant pool while stop was in flight.
+        self.verify_vm_in_tenant_pool(client, base, &expected_pool, &node, &vm_type, vmid)
+            .await?;
 
         // INFRA-R5-M1: Include ?purge=1&destroy-unreferenced-disks=1 and poll the destroy UPID
         // to completion before returning Ok(()).
@@ -1915,5 +1949,339 @@ mod tests {
             "expected destroy UPID failure to propagate, got: {destroy_err}"
         );
         h4.abort();
+    }
+
+    #[tokio::test]
+    async fn r6_m1_destroy_re_verifies_pool_before_delete_and_serializes_per_vmid() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let drv = Arc::new(sample_driver());
+        let plain_client = reqwest::Client::new();
+        let alice_pool = tenant_pool_name("ae-tenant", "alice");
+
+        // 1. Re-verification immediately before DELETE aborts if VMID was reassigned to
+        //    another tenant pool while /status/stop was running.
+        let pool_checks = Arc::new(AtomicUsize::new(0));
+        let delete_called = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let pool_checks_c = pool_checks.clone();
+        let delete_called_c = delete_called.clone();
+        let events_c = events.clone();
+        let alice_pool_c = alice_pool.clone();
+
+        let (base1, h1) = spawn_mock_pve(move |method, target| {
+            events_c.lock().unwrap().push(format!("{method} {target}"));
+            if method == "GET" && target == format!("/api2/json/pools/{alice_pool_c}") {
+                let n = pool_checks_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Initial pre-stop check: VMID 3600 belongs to alice.
+                    return (
+                        200,
+                        r#"{"data":{"members":[{"vmid":3600,"node":"pve1","type":"qemu"}]}}"#.into(),
+                    );
+                }
+                // Pre-DELETE re-verification: VMID 3600 was reassigned to another tenant pool!
+                return (200, r#"{"data":{"members":[]}}"#.into());
+            }
+            if method == "POST" && target == "/api2/json/nodes/pve1/qemu/3600/status/stop" {
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmstop:3600:root@pam:"}"#.into());
+            }
+            if method == "GET" && target.contains("qmstop") && target.ends_with("/status") {
+                return (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into());
+            }
+            if method == "DELETE"
+                && target == "/api2/json/nodes/pve1/qemu/3600?purge=1&destroy-unreferenced-disks=1"
+            {
+                delete_called_c.store(true, Ordering::SeqCst);
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmdestroy:3600:root@pam:"}"#.into());
+            }
+            (404, r#"{"data":null}"#.into())
+        })
+        .await;
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("node".into(), json!("pve1"));
+        metadata.insert("vm_type".into(), json!("qemu"));
+        metadata.insert("vmid".into(), json!(3600));
+        let env = ComputeEnvironment {
+            id: "env-r6-reassigned".into(),
+            tenant_id: "alice".into(),
+            name: "vm-r6-reassigned".into(),
+            driver: DriverKind::Proxmox,
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            status: EnvironmentStatus::Running,
+            endpoint: Some("pve://pve1/qemu/3600".into()),
+            resource_pool: Some(alice_pool.clone()),
+            metadata,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let err = drv
+            .destroy_against_base(
+                &plain_client,
+                &base1,
+                &env,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DriverError::Config(ref msg) if msg.contains("not a member of tenant pool")),
+            "expected Config pool-mismatch error on pre-DELETE re-verification, got: {err:?}"
+        );
+        assert_eq!(
+            pool_checks.load(Ordering::SeqCst),
+            2,
+            "expected pool membership to be checked both before stop and immediately before DELETE"
+        );
+        assert!(
+            !delete_called.load(Ordering::SeqCst),
+            "DELETE must NOT be called when pre-DELETE pool re-verification fails"
+        );
+
+        let log = events.lock().unwrap().clone();
+        let pool_path = format!("GET /api2/json/pools/{alice_pool}");
+        let first_pool_idx = log.iter().position(|e| e == &pool_path).unwrap();
+        let stop_idx = log
+            .iter()
+            .position(|e| e == "POST /api2/json/nodes/pve1/qemu/3600/status/stop")
+            .unwrap();
+        let second_pool_idx = log.iter().rposition(|e| e == &pool_path).unwrap();
+        assert!(first_pool_idx < stop_idx);
+        assert!(stop_idx < second_pool_idx);
+        h1.abort();
+
+        // 2. Per-VMID mutex serializes concurrent destroy calls on the same VMID so
+        //    the second destroy cannot race past verification and purge a recycled VMID.
+        let in_alice_pool = Arc::new(AtomicBool::new(true));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+
+        let in_alice_pool_c = in_alice_pool.clone();
+        let stop_calls_c = stop_calls.clone();
+        let delete_calls_c = delete_calls.clone();
+        let alice_pool_c2 = alice_pool.clone();
+
+        let (base2, h2) = spawn_mock_pve(move |method, target| {
+            if method == "GET" && target == format!("/api2/json/pools/{alice_pool_c2}") {
+                if in_alice_pool_c.load(Ordering::SeqCst) {
+                    return (
+                        200,
+                        r#"{"data":{"members":[{"vmid":3601,"node":"pve1","type":"qemu"}]}}"#.into(),
+                    );
+                }
+                return (200, r#"{"data":{"members":[]}}"#.into());
+            }
+            if method == "POST" && target == "/api2/json/nodes/pve1/qemu/3601/status/stop" {
+                stop_calls_c.fetch_add(1, Ordering::SeqCst);
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmstop:3601:root@pam:"}"#.into());
+            }
+            if method == "DELETE"
+                && target == "/api2/json/nodes/pve1/qemu/3601?purge=1&destroy-unreferenced-disks=1"
+            {
+                delete_calls_c.fetch_add(1, Ordering::SeqCst);
+                in_alice_pool_c.store(false, Ordering::SeqCst);
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmdestroy:3601:root@pam:"}"#.into());
+            }
+            if method == "GET" && target.contains("/tasks/") && target.ends_with("/status") {
+                return (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into());
+            }
+            (404, r#"{"data":null}"#.into())
+        })
+        .await;
+
+        let mut metadata2 = BTreeMap::new();
+        metadata2.insert("node".into(), json!("pve1"));
+        metadata2.insert("vm_type".into(), json!("qemu"));
+        metadata2.insert("vmid".into(), json!(3601));
+        let env2 = ComputeEnvironment {
+            id: "env-r6-concurrent".into(),
+            tenant_id: "alice".into(),
+            name: "vm-r6-concurrent".into(),
+            driver: DriverKind::Proxmox,
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            status: EnvironmentStatus::Running,
+            endpoint: Some("pve://pve1/qemu/3601".into()),
+            resource_pool: Some(alice_pool),
+            metadata: metadata2,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let (r1, r2) = tokio::join!(
+            drv.destroy_against_base(
+                &plain_client,
+                &base2,
+                &env2,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            ),
+            drv.destroy_against_base(
+                &plain_client,
+                &base2,
+                &env2,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            )
+        );
+        // Exactly one destroy succeeds and the serialized duplicate aborts on pool verification.
+        assert!(
+            (r1.is_ok() && r2.is_err()) || (r1.is_err() && r2.is_ok()),
+            "expected exactly one Ok and one Err, got r1={r1:?}, r2={r2:?}"
+        );
+        let failed = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            matches!(failed, DriverError::Config(ref msg) if msg.contains("not a member of tenant pool")),
+            "expected pool membership error for serialized duplicate destroy, got: {failed:?}"
+        );
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        h2.abort();
+
+        // 3. Per-VMID mutex also coordinates destroy_against_base (Tenant A) and
+        //    provision_against_base (Tenant B recycling the same VMID) so Bob's clone
+        //    cannot execute while Alice's destroy is still in flight.
+        let stop_reached = Arc::new(tokio::sync::Notify::new());
+        let events3 = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let stop_polls3 = Arc::new(AtomicUsize::new(0));
+        let destroy_polls3 = Arc::new(AtomicUsize::new(0));
+
+        let stop_reached_c = stop_reached.clone();
+        let events3_c = events3.clone();
+        let stop_polls3_c = stop_polls3.clone();
+        let destroy_polls3_c = destroy_polls3.clone();
+        let alice_pool_c3 = tenant_pool_name("ae-tenant", "alice");
+
+        let (base3, h3) = spawn_mock_pve(move |method, target| {
+            events3_c.lock().unwrap().push(format!("{method} {target}"));
+            if method == "GET" && target == format!("/api2/json/pools/{alice_pool_c3}") {
+                return (
+                    200,
+                    r#"{"data":{"members":[{"vmid":3602,"node":"pve1","type":"qemu"}]}}"#.into(),
+                );
+            }
+            if method == "POST" && target == "/api2/json/nodes/pve1/qemu/3602/status/stop" {
+                stop_reached_c.notify_one();
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmstop:3602:root@pam:"}"#.into());
+            }
+            if method == "DELETE"
+                && target == "/api2/json/nodes/pve1/qemu/3602?purge=1&destroy-unreferenced-disks=1"
+            {
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmdestroy:3602:root@pam:"}"#.into());
+            }
+            if method == "POST" && target == "/api2/json/pools" {
+                return (200, r#"{"data":null}"#.into());
+            }
+            if method == "GET" && target == "/api2/json/cluster/nextid" {
+                return (200, r#"{"data":"3602"}"#.into());
+            }
+            if method == "POST" && target.ends_with("/clone") {
+                return (200, r#"{"data":"UPID:pve1:0:0:0:qmclone:3602:root@pam:"}"#.into());
+            }
+            if method == "POST" && target == "/api2/json/nodes/pve1/qemu/3602/status/start" {
+                return (200, r#"{"data":"UPID:start"}"#.into());
+            }
+            if method == "GET" && target.contains("/tasks/") && target.ends_with("/status") {
+                if target.contains("qmstop") {
+                    if stop_polls3_c.fetch_add(1, Ordering::SeqCst) < 2 {
+                        return (200, r#"{"data":{"status":"running"}}"#.into());
+                    }
+                    return (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into());
+                }
+                if target.contains("qmdestroy") {
+                    if destroy_polls3_c.fetch_add(1, Ordering::SeqCst) < 1 {
+                        return (200, r#"{"data":{"status":"running"}}"#.into());
+                    }
+                    return (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into());
+                }
+                return (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into());
+            }
+            (404, r#"{"data":null}"#.into())
+        })
+        .await;
+
+        let mut metadata3 = BTreeMap::new();
+        metadata3.insert("node".into(), json!("pve1"));
+        metadata3.insert("vm_type".into(), json!("qemu"));
+        metadata3.insert("vmid".into(), json!(3602));
+        let alice_env3 = ComputeEnvironment {
+            id: "env-r6-recycle-alice".into(),
+            tenant_id: "alice".into(),
+            name: "vm-r6-alice".into(),
+            driver: DriverKind::Proxmox,
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            status: EnvironmentStatus::Running,
+            endpoint: Some("pve://pve1/qemu/3602".into()),
+            resource_pool: Some(tenant_pool_name("ae-tenant", "alice")),
+            metadata: metadata3,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let bob_req = ProvisionRequest {
+            env_id: "env-r6-recycle-bob".into(),
+            tenant_id: "bob".into(),
+            name: "vm-r6-bob".into(),
+            allocation_mode: SessionAllocationMode::VmPerTenant,
+            image_or_template: None,
+            config: json!({}),
+            is_admin: false,
+        };
+
+        let drv_a = drv.clone();
+        let client_a = plain_client.clone();
+        let base3_a = base3.clone();
+        let stop_fut = stop_reached.notified();
+        let alice_destroy = tokio::spawn(async move {
+            drv_a
+                .destroy_against_base(
+                    &client_a,
+                    &base3_a,
+                    &alice_env3,
+                    Duration::from_millis(10),
+                    Duration::from_millis(20),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        stop_fut.await;
+
+        // While Alice's destroy is still in flight, Bob provisions and Proxmox returns recycled VMID 3602.
+        let bob_env = drv
+            .provision_against_base(
+                &plain_client,
+                &base3,
+                &bob_req,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        alice_destroy.await.unwrap().unwrap();
+        assert_eq!(bob_env.metadata["vmid"].as_u64(), Some(3602));
+
+        let log3 = events3.lock().unwrap().clone();
+        let last_destroy_poll_idx = log3
+            .iter()
+            .rposition(|e| {
+                e.starts_with("GET ") && e.contains("qmdestroy") && e.ends_with("/status")
+            })
+            .expect("expected Alice destroy UPID poll");
+        let bob_clone_idx = log3
+            .iter()
+            .position(|e| e.starts_with("POST ") && e.ends_with("/clone"))
+            .expect("expected Bob clone POST");
+        assert!(
+            last_destroy_poll_idx < bob_clone_idx,
+            "Bob's clone into recycled VMID 3602 must wait until Alice's destroy completes; events={log3:?}"
+        );
+        h3.abort();
     }
 }
