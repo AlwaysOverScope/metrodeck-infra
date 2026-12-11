@@ -999,12 +999,19 @@ fn email_matches_issuer_scoped_list(
     verified_email: Option<&str>,
     is_primary_issuer: bool,
     issuer_scope: Option<&str>,
+    oidc: &InfraOidcConfig,
 ) -> bool {
     let Some(em) = verified_email else {
         return false;
     };
     if is_primary_issuer {
-        list.iter().any(|entry| entry.eq_ignore_ascii_case(em))
+        // INFRA-R5-M2: Primary-issuer verified emails must never match reserved secondary-namespaced
+        // entries (`github:...`, configured `<scope>:...`, or generic `<label>:<12hex>:...`).
+        if is_reserved_secondary_namespace(em, oidc) {
+            return false;
+        }
+        list.iter()
+            .any(|entry| !is_reserved_secondary_namespace(entry, oidc) && entry.eq_ignore_ascii_case(em))
     } else if let Some(scope) = issuer_scope {
         let scoped = format!("{scope}:{em}");
         list.iter().any(|entry| entry.eq_ignore_ascii_case(&scoped))
@@ -1013,8 +1020,13 @@ fn email_matches_issuer_scoped_list(
     }
 }
 
-fn is_reserved_secondary_subject(sub: &str, oidc: &InfraOidcConfig) -> bool {
-    let lower = sub.to_ascii_lowercase();
+/// Returns `true` if `value` falls into a reserved secondary-provider namespace:
+/// - `github:...`
+/// - any configured `trusted_providers` canonical scope `<scope>:...`
+/// - any generic `<label>:<12-hex-chars>:...` canonical secondary scope pattern (so even removed
+///   secondary providers' stale allowlist/admin entries remain isolated from primary-issuer claims).
+fn is_reserved_secondary_namespace(value: &str, oidc: &InfraOidcConfig) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
     if lower.starts_with("github:") {
         return true;
     }
@@ -1022,6 +1034,19 @@ fn is_reserved_secondary_subject(sub: &str, oidc: &InfraOidcConfig) -> bool {
         let scope = canonical_issuer_scope(&tp.provider, &tp.issuer_url);
         if lower.starts_with(&format!("{scope}:")) {
             return true;
+        }
+    }
+    if let Some((label, rest)) = lower.split_once(':') {
+        if !label.is_empty()
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            if let Some((hash_part, _)) = rest.split_once(':') {
+                if hash_part.len() == 12 && hash_part.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -1039,13 +1064,13 @@ fn authorize_identity(
     issuer_scope: Option<&str>,
     exp: Option<i64>,
 ) -> Result<TenantContext, AuthError> {
-    // INFRA-R4-M4: Prevent primary-issuer subjects from colliding with reserved secondary
-    // provider/GitHub namespaces (`github:` or `<provider>:<hash12>:`).
+    // INFRA-R4-M4 / INFRA-R5-M2: Prevent primary-issuer subjects from colliding with reserved
+    // secondary provider/GitHub namespaces (`github:`, configured `<scope>:`, or `<label>:<12hex>:`).
     if is_primary_issuer
-        && (is_reserved_secondary_subject(primary_sub, oidc)
+        && (is_reserved_secondary_namespace(primary_sub, oidc)
             || all_subs
                 .iter()
-                .any(|cand| is_reserved_secondary_subject(cand, oidc)))
+                .any(|cand| is_reserved_secondary_namespace(cand, oidc)))
     {
         return Err(AuthError::forbidden(
             "OIDC subject uses a reserved secondary provider namespace prefix",
@@ -1078,20 +1103,27 @@ fn authorize_identity(
         .admin_subjects
         .iter()
         .any(|s| all_subs.iter().any(|cand| cand == s));
-    // INFRA-R3-M2: Scope admin_emails and allowed_emails to the primary issuer unless explicitly
-    // prefixed with `<issuer_scope>:<email>` for secondary trusted_providers / GitHub OAuth.
+    // INFRA-R3-M2 / INFRA-R5-M2: Scope admin_emails and allowed_emails to the primary issuer unless
+    // explicitly prefixed with `<issuer_scope>:<email>` for secondary trusted_providers / GitHub OAuth,
+    // and never allow primary-issuer emails to match reserved secondary-namespaced entries.
     let admin_email_match = email_matches_issuer_scoped_list(
         &oidc.admin_emails,
         verified_email,
         is_primary_issuer,
         issuer_scope,
+        oidc,
     );
     // Issuer-bound admin_groups: unscoped group names only match the primary issuer;
-    // secondary issuers must match an explicitly issuer-scoped `<scope>:<group>` entry.
+    // secondary issuers must match an explicitly issuer-scoped `<scope>:<group>` entry;
+    // primary-issuer group/role values must never match reserved secondary-namespaced entries.
     let admin_group_match = if is_primary_issuer {
-        groups
-            .iter()
-            .any(|g| oidc.admin_groups.iter().any(|ag| ag == g))
+        groups.iter().any(|g| {
+            !is_reserved_secondary_namespace(g, oidc)
+                && oidc
+                    .admin_groups
+                    .iter()
+                    .any(|ag| !is_reserved_secondary_namespace(ag, oidc) && ag == g)
+        })
     } else if let Some(scope) = issuer_scope {
         groups.iter().any(|g| {
             let scoped_group = format!("{scope}:{g}");
@@ -1111,6 +1143,7 @@ fn authorize_identity(
         verified_email,
         is_primary_issuer,
         issuer_scope,
+        oidc,
     );
     let is_member_match = member_sub_match || member_email_match;
 
@@ -2245,5 +2278,203 @@ mod tests {
         assert!(is_well_known_asymmetric_issuer("https://accounts.google.com.."));
         assert!(is_well_known_asymmetric_issuer("https://corp.okta.com."));
         assert!(is_well_known_asymmetric_issuer("https://my.auth0.com."));
+    }
+
+    #[tokio::test]
+    async fn r5_m2_primary_issuer_cannot_match_reserved_secondary_groups_emails_or_stale_scopes() {
+        let secret = "test-r5-m2-secret-32-bytes-long!";
+        let partner_iss = "https://auth.partner.local";
+        let partner_scope = canonical_issuer_scope("partner", partner_iss);
+        // Stale secondary provider scope (no longer listed in trusted_providers!)
+        let stale_google_scope = "google:0123456789ab";
+        let verifier = OidcVerifier::new();
+        let future_exp = now_secs() + 3600;
+
+        let oidc = InfraOidcConfig {
+            issuer_url: "https://auth.primary.local".into(),
+            client_id: "cid".into(),
+            admin_groups: vec![
+                "primary-admins".into(),
+                "github:org-admins".into(),
+                format!("{partner_scope}:sec-admins"),
+                format!("{stale_google_scope}:stale-admins"),
+            ],
+            admin_emails: vec![
+                "primary-owner@example.com".into(),
+                "github:gh-admin@example.com".into(),
+                format!("{partner_scope}:partner-admin@example.com"),
+                format!("{stale_google_scope}:google-admin@example.com"),
+            ],
+            allowed_emails: vec![
+                "primary-member@example.com".into(),
+                "github:gh-member@example.com".into(),
+                format!("{stale_google_scope}:google-member@example.com"),
+            ],
+            trusted_providers: vec![TrustedIdentityProvider {
+                provider: "partner".into(),
+                issuer_url: partner_iss.into(),
+                client_id: Some("partner-cid".into()),
+                audience: None,
+                jwks_uri: None,
+                enabled: true,
+            }],
+            hs256_secret: Some(secret.into()),
+            ..Default::default()
+        };
+
+        // Namespace detector checks github:, configured scopes, AND generic <label>:<12hex>:
+        assert!(is_reserved_secondary_namespace("github:123", &oidc));
+        assert!(is_reserved_secondary_namespace("GitHub:org-admins", &oidc));
+        assert!(is_reserved_secondary_namespace(
+            &format!("{partner_scope}:sec-admins"),
+            &oidc
+        ));
+        assert!(is_reserved_secondary_namespace(
+            &format!("{stale_google_scope}:stale-admins"),
+            &oidc
+        ));
+        assert!(is_reserved_secondary_namespace(
+            "GOOGLE:ABCDEF012345:ops",
+            &oidc
+        ));
+        assert!(!is_reserved_secondary_namespace("primary-admins", &oidc));
+        assert!(!is_reserved_secondary_namespace("urn:example:admins", &oidc));
+        assert!(!is_reserved_secondary_namespace("primary-owner@example.com", &oidc));
+
+        // 1. Primary-issuer user with spoofed secondary-scoped group or role MUST NOT match admin_groups -> 403
+        for (groups, roles) in [
+            (vec!["github:org-admins".into()], vec![]),
+            (vec![], vec!["github:org-admins".into()]),
+            (vec![format!("{partner_scope}:sec-admins")], vec![]),
+            (vec![format!("{stale_google_scope}:stale-admins")], vec![]),
+            (vec![], vec![format!("{stale_google_scope}:stale-admins")]),
+        ] {
+            let jwt = sign_hs256_jwt(
+                &JwtClaims {
+                    sub: "normal-primary-user".into(),
+                    iss: Some("https://auth.primary.local".into()),
+                    aud: Some(json!("cid")),
+                    exp: Some(future_exp),
+                    nbf: None,
+                    email: None,
+                    email_verified: None,
+                    groups,
+                    roles,
+                },
+                secret,
+            );
+            let err = verifier.verify_bearer(&jwt, &oidc).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+        }
+
+        // 2. Primary-issuer user with spoofed secondary-scoped email MUST NOT match admin_emails or allowed_emails -> 403
+        for spoofed_email in [
+            "github:gh-admin@example.com",
+            "GitHub:gh-admin@example.com",
+            &format!("{partner_scope}:partner-admin@example.com"),
+            &format!("{stale_google_scope}:google-admin@example.com"),
+            "github:gh-member@example.com",
+            &format!("{stale_google_scope}:google-member@example.com"),
+        ] {
+            let jwt = sign_hs256_jwt(
+                &JwtClaims {
+                    sub: "normal-primary-user".into(),
+                    iss: Some("https://auth.primary.local".into()),
+                    aud: Some(json!("cid")),
+                    exp: Some(future_exp),
+                    nbf: None,
+                    email: Some(spoofed_email.to_string()),
+                    email_verified: Some(true),
+                    groups: vec![],
+                    roles: vec![],
+                },
+                secret,
+            );
+            let err = verifier.verify_bearer(&jwt, &oidc).await.unwrap_err();
+            assert_eq!(
+                err.status,
+                StatusCode::FORBIDDEN,
+                "expected primary email '{spoofed_email}' to be rejected"
+            );
+        }
+
+        // 3. Primary-issuer member with an extra spoofed secondary admin group stays non-admin (no privilege escalation)
+        let member_with_spoofed_group = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "normal-primary-member".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("cid")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: Some("primary-member@example.com".into()),
+                email_verified: Some(true),
+                groups: vec![format!("{stale_google_scope}:stale-admins")],
+                roles: vec!["github:org-admins".into()],
+            },
+            secret,
+        );
+        let member_ctx = verifier
+            .verify_bearer(&member_with_spoofed_group, &oidc)
+            .await
+            .unwrap();
+        assert!(
+            !member_ctx.is_admin,
+            "primary member carrying secondary-scoped group/role must NOT escalate to admin"
+        );
+
+        // 4. Primary-issuer sub shaped like a removed secondary provider (`google:<12hex>:alice`) is rejected -> 403
+        let stale_sub_jwt = sign_hs256_jwt(
+            &JwtClaims {
+                sub: format!("{stale_google_scope}:alice"),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("cid")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: Some("primary-owner@example.com".into()),
+                email_verified: Some(true),
+                groups: vec!["primary-admins".into()],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert_eq!(
+            verifier
+                .verify_bearer(&stale_sub_jwt, &oidc)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // 5. Legitimate primary admin group and email still work, and legitimate secondary scoped entries still work
+        let legit_primary = sign_hs256_jwt(
+            &JwtClaims {
+                sub: "legit-admin".into(),
+                iss: Some("https://auth.primary.local".into()),
+                aud: Some(json!("cid")),
+                exp: Some(future_exp),
+                nbf: None,
+                email: Some("primary-owner@example.com".into()),
+                email_verified: Some(true),
+                groups: vec!["primary-admins".into()],
+                roles: vec![],
+            },
+            secret,
+        );
+        assert!(verifier.verify_bearer(&legit_primary, &oidc).await.unwrap().is_admin);
+
+        let legit_secondary = authorize_identity(
+            &oidc,
+            &format!("{partner_scope}:sec-user"),
+            &[format!("{partner_scope}:sec-user")],
+            None,
+            false,
+            vec!["sec-admins".into()],
+            false,
+            Some(&partner_scope),
+            Some(future_exp),
+        )
+        .unwrap();
+        assert!(legit_secondary.is_admin);
     }
 }

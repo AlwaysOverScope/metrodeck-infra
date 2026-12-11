@@ -76,7 +76,7 @@ const GITHUB_REDIRECT_ALLOWED_HOSTS: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RedirectScope {
-    GithubReleases,
+    GithubReleases { repo: String },
     ManifestOrigin(reqwest::Url),
 }
 
@@ -85,6 +85,50 @@ fn manifest_parent_dir_prefix(manifest_url: &reqwest::Url) -> String {
     match path.rfind('/') {
         Some(idx) => path[..=idx].to_string(),
         None => "/".to_string(),
+    }
+}
+
+fn path_starts_with_ignore_ascii_case(path: &str, prefix: &str) -> bool {
+    path.len() > prefix.len()
+        && path
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn extract_github_release_manifest_repo(url: &reqwest::Url) -> Option<String> {
+    if !url
+        .host_str()
+        .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("github.com"))
+        || !matches!(url.port(), None | Some(443))
+    {
+        return None;
+    }
+    if has_encoded_or_raw_traversal(url.as_str(), url) {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.collect();
+    if segs.len() < 5 {
+        return None;
+    }
+    let repo = format!("{}/{}", segs[0], segs[1]);
+    if validate_github_repo(&repo).is_err() || segs[2] != "releases" {
+        return None;
+    }
+    let is_download = segs[3] == "download" && !segs[4].is_empty();
+    let is_latest_download =
+        segs[3] == "latest" && segs.get(4) == Some(&"download") && segs.get(5).is_some_and(|s| !s.is_empty());
+    if is_download || is_latest_download {
+        Some(repo)
+    } else {
+        None
+    }
+}
+
+fn redirect_scope_for_manifest_url(manifest_url: &reqwest::Url) -> RedirectScope {
+    if let Some(repo) = extract_github_release_manifest_repo(manifest_url) {
+        RedirectScope::GithubReleases { repo }
+    } else {
+        RedirectScope::ManifestOrigin(manifest_url.clone())
     }
 }
 
@@ -131,7 +175,8 @@ fn check_redirect_target(
         .map_err(|e| format!("redirect target rejected: {e}"))?;
 
     match scope {
-        RedirectScope::GithubReleases => {
+        RedirectScope::GithubReleases { repo } => {
+            validate_github_repo(repo)?;
             let host = url
                 .host_str()
                 .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
@@ -141,6 +186,31 @@ fn check_redirect_target(
                 return Err(format!(
                     "redirect target host '{host}' is not an allowed GitHub release host"
                 ));
+            }
+            // INFRA-R5-L1: Pin github.com hops to /{repo}/releases/ and api.github.com hops to
+            // /repos/{repo}/ while still permitting objects/release-assets.githubusercontent.com.
+            if host == "github.com" {
+                let expected_prefix = format!("/{repo}/releases/");
+                if has_encoded_or_raw_traversal(url.as_str(), url)
+                    || !path_starts_with_ignore_ascii_case(url.path(), &expected_prefix)
+                {
+                    return Err(format!(
+                        "redirect target '{}' does not match configured GitHub releases prefix '{}'",
+                        url.as_str(),
+                        expected_prefix
+                    ));
+                }
+            } else if host == "api.github.com" {
+                let expected_prefix = format!("/repos/{repo}/");
+                if has_encoded_or_raw_traversal(url.as_str(), url)
+                    || !path_starts_with_ignore_ascii_case(url.path(), &expected_prefix)
+                {
+                    return Err(format!(
+                        "redirect target '{}' does not match configured GitHub API repo prefix '{}'",
+                        url.as_str(),
+                        expected_prefix
+                    ));
+                }
             }
         }
         RedirectScope::ManifestOrigin(manifest_url) => {
@@ -161,10 +231,13 @@ fn redirect_scope_for_download_url(
     policy: &InfraUpdatePolicy,
 ) -> Result<RedirectScope, String> {
     let url = validate_release_url(raw_url, policy)?;
-    // INFRA-R4-M3: Classify github.com/{repo}/releases/download/... as GithubReleases BEFORE
-    // checking ManifestOrigin so GitHub-hosted releases.json redirects to objects.githubusercontent.com work.
+    // INFRA-R4-M3 / INFRA-R5-L1: Classify github.com/{repo}/releases/download/... as
+    // GithubReleases { repo } BEFORE checking ManifestOrigin so GitHub-hosted releases.json
+    // redirects to objects.githubusercontent.com work while remaining pinned to {repo}.
     if is_allowed_github_release_download_url(&url, policy) {
-        return Ok(RedirectScope::GithubReleases);
+        return Ok(RedirectScope::GithubReleases {
+            repo: policy.github_repo.trim().to_string(),
+        });
     }
     if let Some(manifest_raw) = policy
         .manifest_url
@@ -176,11 +249,18 @@ fn redirect_scope_for_download_url(
             if !has_encoded_or_raw_traversal(manifest_raw, &manifest_url)
                 && url_matches_manifest_dir_scope(&url, &manifest_url)
             {
+                if let Some(repo) = extract_github_release_manifest_repo(&url) {
+                    return Ok(RedirectScope::GithubReleases { repo });
+                }
                 return Ok(RedirectScope::ManifestOrigin(manifest_url));
             }
         }
     }
-    Ok(RedirectScope::GithubReleases)
+    let repo = policy.github_repo.trim();
+    validate_github_repo(repo)?;
+    Ok(RedirectScope::GithubReleases {
+        repo: repo.to_string(),
+    })
 }
 
 fn build_updater_http_client(
@@ -525,10 +605,12 @@ pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<R
         let manifest_url = validate_and_resolve_https_url(manifest, false)
             .await
             .map_err(|e| e.to_string())?;
-        let manifest_client = build_updater_http_client(
-            Duration::from_secs(12),
-            RedirectScope::ManifestOrigin(manifest_url),
-        )?;
+        // INFRA-R5-L1: GitHub-hosted releases.json (github.com/{repo}/releases/(download|latest/download)/...)
+        // redirects via github.com/{repo}/releases/download/... and objects.githubusercontent.com;
+        // select GithubReleases { repo } instead of ManifestOrigin so legitimate GitHub redirects work
+        // while staying pinned to {repo}.
+        let manifest_scope = redirect_scope_for_manifest_url(&manifest_url);
+        let manifest_client = build_updater_http_client(Duration::from_secs(12), manifest_scope)?;
         let resp = manifest_client
             .get(manifest)
             .send()
@@ -583,13 +665,17 @@ pub async fn check_latest_release(policy: &InfraUpdatePolicy) -> Result<Option<R
         }));
     }
 
-    let client = build_updater_http_client(Duration::from_secs(12), RedirectScope::GithubReleases)?;
-
     let repo = policy.github_repo.trim();
     if repo.is_empty() {
         return Ok(None);
     }
     validate_github_repo(repo)?;
+    let client = build_updater_http_client(
+        Duration::from_secs(12),
+        RedirectScope::GithubReleases {
+            repo: repo.to_string(),
+        },
+    )?;
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
     validate_and_resolve_https_url(&url, false)
         .await
@@ -1310,7 +1396,9 @@ mod tests {
             .is_err()
         );
         // Rejected: private / metadata IP targets and non-allowlisted hosts on redirect hops
-        let gh_scope = RedirectScope::GithubReleases;
+        let gh_scope = RedirectScope::GithubReleases {
+            repo: "AlwaysOverScope/metrodeck-infra".into(),
+        };
         let manifest_scope = RedirectScope::ManifestOrigin(
             reqwest::Url::parse("https://updates.example.com/releases.json").unwrap(),
         );
@@ -1440,7 +1528,9 @@ mod tests {
             "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.2.0/bin",
             None,
             None,
-            RedirectScope::GithubReleases,
+            RedirectScope::GithubReleases {
+                repo: "AlwaysOverScope/metrodeck-infra".into(),
+            },
         )
         .await
         .unwrap_err();
@@ -1452,7 +1542,9 @@ mod tests {
             "http://example.com/bin",
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             None,
-            RedirectScope::GithubReleases,
+            RedirectScope::GithubReleases {
+                repo: "AlwaysOverScope/metrodeck-infra".into(),
+            },
         )
         .await
         .unwrap_err();
@@ -1561,7 +1653,12 @@ mod tests {
             &gh_manifest_policy,
         )
         .unwrap();
-        assert_eq!(dl_scope, RedirectScope::GithubReleases);
+        assert_eq!(
+            dl_scope,
+            RedirectScope::GithubReleases {
+                repo: "AlwaysOverScope/metrodeck-infra".into()
+            }
+        );
         assert!(
             check_redirect_target(
                 &reqwest::Url::parse(
@@ -1572,6 +1669,113 @@ mod tests {
                 &dl_scope
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn r5_l1_pins_github_redirect_hops_to_repo_and_classifies_github_hosted_manifest_urls() {
+        let gh_scope = RedirectScope::GithubReleases {
+            repo: "AlwaysOverScope/metrodeck-infra".into(),
+        };
+
+        // Allowed hops pinned to configured repo + GitHub asset CDN hosts
+        for good in [
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.3.0/releases.json",
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest/download/releases.json",
+            "https://api.github.com/repos/AlwaysOverScope/metrodeck-infra/releases?per_page=10",
+            "https://api.github.com/repos/AlwaysOverScope/metrodeck-infra/releases/assets/999",
+            "https://objects.githubusercontent.com/github-production-release-asset/999?X-Amz-Signature=abc",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/999",
+        ] {
+            let u = reqwest::Url::parse(good).unwrap();
+            assert!(
+                check_redirect_target(&u, 0, &gh_scope).is_ok(),
+                "expected GithubReleases scope to allow {good}"
+            );
+        }
+
+        // Rejected hops: other repos, non-release paths on github.com, non-repo paths on api.github.com, traversal
+        for bad in [
+            "https://github.com/attacker/evil/releases/download/v1.0.0/bin",
+            "https://github.com/AlwaysOverScope/metrodeck-infra-evil/releases/download/v1.0.0/bin",
+            "https://github.com/AlwaysOverScope/metrodeck-infra/raw/main/releases.json",
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/",
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/%2e%2e/%2e%2e/attacker/evil/releases/download/v1/bin",
+            "https://api.github.com/repos/attacker/evil/releases",
+            "https://api.github.com/repos/AlwaysOverScope/metrodeck-infra-evil/releases",
+            "https://api.github.com/user",
+            "https://api.github.com/repos/AlwaysOverScope/metrodeck-infra/",
+        ] {
+            let u = reqwest::Url::parse(bad).unwrap();
+            assert!(
+                check_redirect_target(&u, 0, &gh_scope).is_err(),
+                "expected GithubReleases scope to reject {bad}"
+            );
+        }
+
+        // Manifest scope classification for GitHub-hosted releases.json (both latest/download and download/<tag>)
+        let latest_manifest = reqwest::Url::parse(
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest/download/releases.json",
+        )
+        .unwrap();
+        let latest_scope = redirect_scope_for_manifest_url(&latest_manifest);
+        assert_eq!(latest_scope, gh_scope);
+        // Legitimate GitHub latest -> tag -> objects CDN redirect chain succeeds
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse(
+                    "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.3.0/releases.json"
+                )
+                .unwrap(),
+                0,
+                &latest_scope
+            )
+            .is_ok()
+        );
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse(
+                    "https://objects.githubusercontent.com/github-production-release-asset/12345"
+                )
+                .unwrap(),
+                1,
+                &latest_scope
+            )
+            .is_ok()
+        );
+        // Cross-repo redirect from GitHub manifest is rejected
+        assert!(
+            check_redirect_target(
+                &reqwest::Url::parse(
+                    "https://github.com/attacker/evil/releases/download/v0.3.0/releases.json"
+                )
+                .unwrap(),
+                0,
+                &latest_scope
+            )
+            .is_err()
+        );
+
+        let tagged_manifest = reqwest::Url::parse(
+            "https://github.com/AlwaysOverScope/metrodeck-infra/releases/download/v0.3.0/releases.json",
+        )
+        .unwrap();
+        assert_eq!(redirect_scope_for_manifest_url(&tagged_manifest), gh_scope);
+
+        // Non-GitHub manifest URLs and non-release GitHub URLs stay pinned to ManifestOrigin
+        let custom_manifest =
+            reqwest::Url::parse("https://updates.example.com/infra/releases.json").unwrap();
+        assert_eq!(
+            redirect_scope_for_manifest_url(&custom_manifest),
+            RedirectScope::ManifestOrigin(custom_manifest)
+        );
+        let raw_gh_manifest = reqwest::Url::parse(
+            "https://github.com/AlwaysOverScope/metrodeck-infra/raw/main/releases.json",
+        )
+        .unwrap();
+        assert_eq!(
+            redirect_scope_for_manifest_url(&raw_gh_manifest),
+            RedirectScope::ManifestOrigin(raw_gh_manifest)
         );
     }
 
